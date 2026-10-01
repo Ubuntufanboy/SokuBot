@@ -8,6 +8,9 @@
 #SBATCH --signal=USR1@300
 #SBATCH --requeue
 #SBATCH --open-mode=append
+# gpuk nodes mount a DIFFERENT /cache/home (a lagging one-way copy, 2026-10-01): a learner there
+# reads stale code and writes a learner.addr no actor can see.
+#SBATCH --exclude=gpuk[001-018]
 #SBATCH --output=%x.%j.out
 #
 # The real-game PPO learner (scripts/train_vscom_ppo.py). Actors (vscom_actors.slurm) find it
@@ -21,6 +24,13 @@
 # process resumes from latest.pt with a new nonce, and the actors reconnect to it.
 set -uo pipefail
 cd ~/SokuBot
+# The same check for any node not excluded above: home must be the login node's, so the code
+# deployed at submit time must be the code here. Submit with DEPLOYED_EXPECT="$(cat ~/SokuBot/DEPLOYED)".
+if [ -n "${DEPLOYED_EXPECT:-}" ] && [ "$(cat DEPLOYED 2>/dev/null)" != "$DEPLOYED_EXPECT" ]; then
+    echo "== $(hostname): home is not the submit host's (DEPLOYED '$(cat DEPLOYED 2>/dev/null)'," \
+         "expected '$DEPLOYED_EXPECT'); refusing to start" | tee -a ~/sokubot-runs/learner-fs-refusals.txt
+    exit 3
+fi
 echo "== $(date -Is) job ${SLURM_JOB_ID} restart ${SLURM_RESTART_COUNT:-0} on $(hostname)"
 echo "== deployed: $(cat DEPLOYED 2>/dev/null || echo UNKNOWN)"
 nvidia-smi ${CUDA_VISIBLE_DEVICES:+--id=$CUDA_VISIBLE_DEVICES} --query-gpu=name,memory.total --format=csv,noheader || true
