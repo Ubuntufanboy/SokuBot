@@ -230,6 +230,9 @@ def main(argv: list[str] | None = None) -> int:
                          "(the opponent curriculum); empty: uniform")
     ap.add_argument("--ckpt-every", type=int, default=20, help="updates")
     ap.add_argument("--snapshot-minutes", type=float, default=30.0)
+    ap.add_argument("--snapshot-at", default="",
+                    help="decision counts, comma-separated, at which to also save "
+                         "policy_at_<N>M.pt -- to compare runs of different budgets at equal ones")
     ap.add_argument("--stop-after-hours", type=float, default=0.0)
     ap.add_argument("--done-linger", type=float, default=30.0,
                     help="seconds to keep serving after the budget, so every actor hears `done`")
@@ -340,12 +343,14 @@ def main(argv: list[str] | None = None) -> int:
                      "button_rates_path": str(a.button_rates or ck["button_rates_path"])},
                     a.run_dir / tag)
 
-    def snapshot() -> None:
+    def snapshot(name: str | None = None) -> None:
         atomic_save({"policy": {k: v.cpu() for k, v in policy.state_dict().items()},
                      "obs": obs.state_dict(), "history": H, "ticks": ticks, "slots": slots,
                      "obs_extra": obs.n_extra, "obs_spec": init_meta.get("obs_spec"),
                      "version": version, "decisions": decisions, "init": str(init_path)},
-                    a.run_dir / f"policy_v{version:06d}.pt")
+                    a.run_dir / (name or f"policy_v{version:06d}.pt"))
+
+    snap_at = sorted(float(x) for x in a.snapshot_at.split(",") if x.strip())
 
     rc = 0
     while decisions < a.budget:
@@ -392,6 +397,9 @@ def main(argv: list[str] | None = None) -> int:
         version += 1
         hub.publish(version, policy)
         n = int(sum(len(s["reward"]) for s in fresh))
+        for at in snap_at:
+            if decisions < at <= decisions + n:
+                snapshot(f"policy_at_{at / 1e6:g}M.pt")
         decisions += n
         new_rounds = hub.drain_rounds()
         all_rounds.extend(new_rounds)

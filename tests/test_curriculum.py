@@ -51,7 +51,9 @@ def test_the_learner_moves_the_level_and_actors_relaunch_at_a_match_boundary(tmp
                     "--batch", "32", "--segment", "8", "--device", "cpu", "--ckpt-every", "1",
                     "--snapshot-minutes", "0", "--done-linger", "7", "--budget", "512",
                     "--level-schedule", "0,3", "--advance-rate", "0.3", "--advance-window", "16",
-                    "--curriculum-char", "-1", "--prev-level-frac", "0"]) == 0
+                    "--curriculum-char", "-1", "--prev-level-frac", "0",
+                    "--snapshot-at", "0.0001e6"]) == 0
+    assert (run / "policy_at_0.0001M.pt").exists()          # the first update that crosses 100
     lines = [json.loads(l) for l in (run / "log.jsonl").read_text().splitlines()]
     # How many rounds are buffered before the first update depends on the machine, so the stage
     # can pass at update 1: what is guaranteed is that play STARTS at level 0 and ends at 3.
