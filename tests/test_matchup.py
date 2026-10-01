@@ -161,3 +161,21 @@ def test_learner_and_actor_train_a_widened_policy_on_the_hand(tmp_path):
     assert w[:, :, -N_EXTRA:].abs().sum() > 0               # it trained on the new inputs
     json.loads((run / "config.json").read_text())
     client.stop.wait(60)
+
+
+def test_an_actor_builds_a_real_launch_from_the_learners_meta(tmp_path, monkeypatch):
+    """`vscom_play.game_for` with the ACTOR's namespace -- the path the fake-game tests skip, and
+    where actors died on a field (`capture`) only vscom_play's own flags set."""
+    from scripts import vscom_actor, vscom_play
+    monkeypatch.setattr(vscom_play, "prepare_game", lambda k, a: tmp_path / f"game{k}")
+    monkeypatch.setattr(vscom_play, "free_display", lambda seed: 7)
+    a = vscom_actor.parse_args(["--run-dir", str(tmp_path), "--work", str(tmp_path / "w"),
+                                "--local", str(tmp_path / "l")])
+    weights = ",".join(["1"] * 20)
+    vscom_actor.configure(a, {"level": 3, "p2_char": -1, "p2_char_weights": weights,
+                              "p1_deck_cards": vscom_play.CIRNO_DECK})
+    g = vscom_play.game_for(0, a, tmp_path / "replays")
+    assert g.env["SFE_P2_CHAR_WEIGHTS"] == weights
+    assert g.env["SFE_P1_DECK_CARDS"] == vscom_play.CIRNO_DECK
+    assert g.env["SFE_P2_CHAR"] == "-1" and g.env["SFE_COM_LEVEL"] == "3"
+    assert "SFE_AGENT_CAPTURE" not in g.env

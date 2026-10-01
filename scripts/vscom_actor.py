@@ -220,8 +220,18 @@ def play_game(k: int, client: LearnerClient, make_game, seed: int, stats: dict) 
             time.sleep(min(300, 30 * failures))
 
 
-def main(argv: list[str] | None = None) -> int:
-    from scripts import vscom_play
+def configure(a: argparse.Namespace, meta: dict) -> argparse.Namespace:
+    """Everything `vscom_play.game_for` reads that the actor's own flags do not set, from the
+    learner: the opponent schedule and weights, the level, Cirno and her deck; no recording.
+    (`game_for` grew `capture`/`video` after the first actor run, and actors died on it.)"""
+    a.level, a.p2_char, a.p1_char, a.p1_deck = meta["level"], meta["p2_char"], 16, 0
+    a.p2_char_weights = meta.get("p2_char_weights", "")
+    a.p1_deck_cards = meta.get("p1_deck_cards", "")
+    a.capture = a.video = False
+    return a
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--run-dir", type=Path, required=True)
     ap.add_argument("--games", type=int, default=8)
@@ -235,7 +245,12 @@ def main(argv: list[str] | None = None) -> int:
                     default=Path("~/sfe-vscom-dll/SokuFrameExtractor.dll").expanduser())
     ap.add_argument("--work", type=Path, default=None)
     ap.add_argument("--local", type=Path, default=None)
-    a = ap.parse_args(argv)
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    from scripts import vscom_play
+    a = parse_args(argv)
     host = socket.gethostname().split(".")[0]
     actor_id = f"{host}-{os.getpid()}"
     a.work = a.work or Path(f"~/sfe-vscom-work/actors/{actor_id}").expanduser()
@@ -253,10 +268,7 @@ def main(argv: list[str] | None = None) -> int:
         print("no learner within an hour; giving up", flush=True)
         return 1
     meta = client.meta
-    # vscom_play's launcher, configured from the learner: the opponent schedule, the level.
-    a.level, a.p2_char, a.p1_char, a.p1_deck = meta["level"], meta["p2_char"], 16, 0
-    a.p2_char_weights = meta.get("p2_char_weights", "")
-    a.p1_deck_cards = meta.get("p1_deck_cards", "")
+    configure(a, meta)
 
     def make_game(k: int):
         return vscom_play.game_for(k, a, replays)
