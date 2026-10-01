@@ -43,7 +43,7 @@ from sokubot.rl.policy import SokuPolicy
 from sokubot.rl.policy_io import load_agent
 from scripts.vscom_play import CIRNO_DECK
 from sokubot.rl.ppo import PPOConfig, ppo_update
-from sokubot.rl.real_ppo import PROTOCOL, recv_msg, send_msg
+from sokubot.rl.real_ppo import PROTOCOL, Curriculum, recv_msg, send_msg
 from sokubot.rl.state_critic import StateCritic, lambda_returns
 from sokubot.rl.state_reward import StateRewardConfig
 from scripts.train_state_ppo import atomic_save, rng_state
@@ -60,6 +60,8 @@ class Hub:
         self.weights_blob = b""
         self.meta = meta
         self.done = False
+        self.level = meta.get("level")        # the COM difficulty actors should play now
+        self.stage = meta.get("stage", 0)
         self.actors: dict[str, float] = {}
         self.rounds: list[dict] = []
 
@@ -117,7 +119,8 @@ def serve(conn: socket.socket, peer, hub: Hub) -> None:
             if msg["type"] == "segment":
                 hub.add(msg["segment"])
             if msg["type"] in ("segment", "ping"):
-                send_msg(conn, {"type": "ack", "version": hub.version, "done": hub.done})
+                send_msg(conn, {"type": "ack", "version": hub.version, "done": hub.done,
+                                "level": hub.level, "stage": hub.stage})
             elif msg["type"] == "weights":
                 with hub.lock:
                     blob = hub.weights_blob
@@ -208,6 +211,18 @@ def main(argv: list[str] | None = None) -> int:
                     help="frames of timing noise on executed actions, as in the simulator arena")
     ap.add_argument("--level", type=int, default=3)
     ap.add_argument("--p2-char", type=int, default=-1, help="-1: a random COM character per match")
+    ap.add_argument("--level-schedule", default="",
+                    help="COM difficulty curriculum, e.g. '0,1,2,3' (Easy..Lunatic); empty: --level "
+                         "throughout. One game per actor task stays at the last level (the probe)")
+    ap.add_argument("--advance-rate", type=float, default=0.35,
+                    help="advance a stage at this round-win rate against --curriculum-char")
+    ap.add_argument("--advance-window", type=int, default=300, help="rounds the rate is taken over")
+    ap.add_argument("--stage-max-decisions", type=float, default=8e6,
+                    help="advance anyway after this many decisions in a stage")
+    ap.add_argument("--curriculum-char", type=int, default=7, help="7: Yuyuko; -1: every opponent")
+    ap.add_argument("--prev-level-frac", type=float, default=0.25,
+                    help="share of game slots that stay one stage back, so a stage that starts at "
+                         "0%% wins still sees wins")
     ap.add_argument("--p1-deck-cards", default=None,
                     help="P1's 20 card ids (default: vscom_play.CIRNO_DECK); '' for the game's own")
     ap.add_argument("--p2-char-weights", default="",
@@ -260,6 +275,9 @@ def main(argv: list[str] | None = None) -> int:
     torch.manual_seed(a.seed)
     version, decisions, dropped = 0, 0, 0
     all_rounds: list[dict] = []
+    cur = (Curriculum(tuple(int(x) for x in a.level_schedule.split(",")), a.advance_rate,
+                      a.advance_window, a.stage_max_decisions, a.curriculum_char)
+           if a.level_schedule else None)
     if ck:
         policy.load_state_dict(ck["policy"])
         reference.load_state_dict(ck["reference"])
@@ -277,6 +295,8 @@ def main(argv: list[str] | None = None) -> int:
         rng.bit_generator.state = ck["rng"]["numpy"]
         version, decisions, dropped = ck["version"], ck["decisions"], ck["dropped"]
         all_rounds = ck["rounds"]
+        if cur is not None and ck.get("curriculum"):
+            cur = Curriculum(**{**ck["curriculum"], "levels": tuple(ck["curriculum"]["levels"])})
         print(f"resumed from {latest} at version {version}, {decisions:,} decisions", flush=True)
     if (a.run_dir / "DONE").exists():
         print("DONE exists: this run is finished", flush=True)
@@ -284,7 +304,10 @@ def main(argv: list[str] | None = None) -> int:
 
     meta = {"history": H, "ticks": ticks, "slots": slots, "obs": obs.state_dict(),
             "obs_dim": obs.dim, "segment": a.segment, "jitter_sigma": cfg.jitter_sigma,
-            "reward": reward_cfg, "level": a.level, "p2_char": a.p2_char,
+            "reward": reward_cfg, "level": cur.level if cur else a.level, "p2_char": a.p2_char,
+            "probe_level": cur.levels[-1] if cur else None,
+            "levels": list(cur.levels) if cur else None, "stage": cur.stage if cur else 0,
+            "prev_level_frac": a.prev_level_frac if cur else 0.0,
             "p2_char_weights": a.p2_char_weights, "obs_extra": obs.n_extra,
             "p1_deck_cards": CIRNO_DECK if a.p1_deck_cards is None else a.p1_deck_cards}
     hub = Hub(meta)
@@ -313,6 +336,7 @@ def main(argv: list[str] | None = None) -> int:
                       "opt": btn_floor.opt.state_dict()},
                      "rng": rng_state(rng), "version": version, "decisions": decisions,
                      "dropped": dropped, "rounds": all_rounds, "init": str(init_path),
+                     "curriculum": cur.state() if cur else None,
                      "button_rates_path": str(a.button_rates or ck["button_rates_path"])},
                     a.run_dir / tag)
 
@@ -372,13 +396,31 @@ def main(argv: list[str] | None = None) -> int:
         new_rounds = hub.drain_rounds()
         all_rounds.extend(new_rounds)
         recent = summarize(all_rounds[-2000:])
+        cur_rec: dict = {}
+        if cur is not None:
+            why = cur.step(all_rounds, version, decisions)
+            if why:
+                with hub.lock:
+                    hub.level = hub.meta["level"] = cur.level
+                    hub.stage = hub.meta["stage"] = cur.stage
+                print(f"CURRICULUM v{version}: now level {cur.level} (stage {cur.stage}): {why}",
+                      flush=True)
+            n_g, rate_g = cur.gate(all_rounds)
+            probe = [r for r in all_rounds[-20_000:] if r.get("probe")][-600:]
+            probe_c = [r for r in probe if r["opponent"] == cur.character][-300:]
+            cur_rec = {"level": cur.level, "stage": cur.stage, "gate_rounds": n_g,
+                       "gate_rate": rate_g,
+                       "probe_round_win": (sum(r["won"] for r in probe) / len(probe)
+                                           if probe else None), "probe_rounds": len(probe),
+                       "probe_char_win": (sum(r["won"] for r in probe_c) / len(probe_c)
+                                          if probe_c else None), "probe_char_rounds": len(probe_c)}
         now = time.time()
         rec = {"version": version, "decisions": decisions, "samples": n,
                "decisions_per_s": (decisions - last_dec) / max(now - last_t, 1e-9),
                "update_s": now - t0, "dropped_segments": dropped,
                "lag_mean": float(np.mean(lag)), "lag_max": int(max(lag)),
                "actors": len(hub.actors), "reward_mean": float(batch["ret"].mean()),
-               "recent": recent, "elapsed_h": (now - t_start) / 3600,
+               "recent": recent, "elapsed_h": (now - t_start) / 3600, **cur_rec,
                **{k: v for k, v in stats.items() if isinstance(v, (int, float))}}
         last_t, last_dec = now, decisions
         log.write(json.dumps(rec) + "\n")
@@ -390,7 +432,10 @@ def main(argv: list[str] | None = None) -> int:
                   f"| kl {stats.get('kl', 0):.4f} clip {stats.get('clip_frac', 0):.2f} "
                   f"ent {stats.get('entropy', 0):.2f} v_r2 {stats.get('v_r2', 0):+.2f} | "
                   f"recent rounds won {r.get('round_win', 0) or 0:.3f} of {r.get('rounds', 0)}, "
-                  f"matches {r.get('match_win') if r.get('match_win') is not None else '-'}",
+                  f"matches {r.get('match_win') if r.get('match_win') is not None else '-'}"
+                  + (f" | level {cur_rec['level']} gate {cur_rec['gate_rounds']} rounds at "
+                     f"{cur_rec['gate_rate']} | probe {cur_rec['probe_char_win']} of "
+                     f"{cur_rec['probe_char_rounds']}" if cur_rec else ""),
                   flush=True)
         if version % a.ckpt_every == 0:
             save()

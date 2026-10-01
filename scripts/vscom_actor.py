@@ -14,6 +14,7 @@ run is done, or at --stop-after-hours.
 from __future__ import annotations
 
 import argparse
+import copy
 import os
 import queue
 import shutil
@@ -48,6 +49,8 @@ class LearnerClient(threading.Thread):
         self.meta: dict | None = None
         self.obs: StateObs | None = None
         self.current: tuple[int, SokuPolicy] | None = None   # (version, policy), swapped whole
+        self.level: int | None = None          # the COM difficulty the learner wants played now
+        self.stage = 0
         self.sent = self.dropped = 0
 
     def _policy(self, sd: dict) -> SokuPolicy:
@@ -81,6 +84,8 @@ class LearnerClient(threading.Thread):
                     self.obs = obs.eval()
                 wt = recv_msg(s)
                 self.current = (wt["version"], self._policy(wt["weights"]))
+                self.level = w["meta"].get("level")
+                self.stage = w["meta"].get("stage", 0)
                 if w.get("done"):
                     self.stop.set()
                 self.ready.set()
@@ -108,6 +113,9 @@ class LearnerClient(threading.Thread):
                     except queue.Empty:
                         send_msg(s, {"type": "ping"})
                     ack = recv_msg(s)
+                    if "level" in ack:
+                        self.level = ack["level"]
+                        self.stage = ack.get("stage", 0)
                     if ack.get("done"):
                         print(f"[{self.actor_id}] the learner says the run is done", flush=True)
                         self.stop.set()
@@ -159,18 +167,44 @@ def sample(pol: SokuPolicy, o: np.ndarray, sigma: float, gen: torch.Generator):
     return act[0].numpy().astype(np.uint8), float(lp[0])
 
 
-def play_game(k: int, client: LearnerClient, make_game, seed: int, stats: dict) -> None:
-    """One game slot: launch, play rounds into segments until told to stop, relaunch on failure."""
+def holds_back(seed: int, k: int, frac: float) -> bool:
+    """Whether game slot (actor seed, k) plays one curriculum stage back: a stable hash, so about
+    `frac` of slots do and the same ones always do."""
+    return ((seed * 1000 + k) * 2654435761 % 2 ** 32) / 2 ** 32 < frac
+
+
+def play_game(k: int, client: LearnerClient, make_game, seed: int, stats: dict,
+              probe: bool = False) -> None:
+    """One game slot: launch, play rounds into segments until told to stop, relaunch on failure.
+
+    `make_game(k, level)` launches at a COM difficulty. Under a curriculum the learner moves the
+    level; the game is relaunched at the next MATCH boundary, never mid-match. A `probe` slot stays
+    at the curriculum's last level throughout, to measure the target while the rest train.
+    """
     torch.set_num_threads(1)
     gen = torch.Generator().manual_seed(seed * 1000 + k)
     client.ready.wait()
     meta = client.meta
     cfg = meta["reward"]
     failures = 0
+
+    # A fixed share of slots plays one stage back (`prev_level_frac`), chosen by a stable hash of
+    # the slot so the same games stay back and relaunches happen only when a stage changes.
+    back = holds_back(seed, k, meta.get("prev_level_frac", 0.0))
+
+    def wanted() -> int | None:
+        if probe and meta.get("probe_level") is not None:
+            return meta["probe_level"]
+        if back and meta.get("levels") and client.stage > 0:
+            return meta["levels"][client.stage - 1]
+        return client.level
+
     while not client.stop.is_set():
         game = None
+        relaunch = False
         try:
-            game = make_game(k)
+            level = wanted()
+            game = make_game(k, level)
             env = VsComEnv(game.start(), timeout=120.0)
             builder = SegmentBuilder(meta["segment"], cfg)
             win = Window(meta["history"], meta["slots"], extra=client.obs.n_extra > 0)
@@ -194,7 +228,8 @@ def play_game(k: int, client: LearnerClient, make_game, seed: int, stats: dict) 
                             "p1_hp": t2.hp_frac[0], "p2_hp": t2.hp_frac[1], "decisions": n,
                             "match_over": t2.match_state == MATCH_OVER,
                             "match_won": t2.match_state == MATCH_OVER and t2.score[0] > t2.score[1],
-                            "score": list(t2.score), "version": version})
+                            "score": list(t2.score), "version": version,
+                            "level": level, "probe": probe})
                         o_next = o                     # unused: the step is terminal
                     else:
                         o_next = observe(client.obs, win, t2)
@@ -207,6 +242,9 @@ def play_game(k: int, client: LearnerClient, make_game, seed: int, stats: dict) 
                         stats["rounds"] += 1
                         break
                     t, o = t2, o_next
+                if t2.match_state == MATCH_OVER and wanted() != level:
+                    relaunch = True                     # the curriculum moved: next level
+                    break
         except Exception as e:                         # one dead game must not end the actor
             failures += 1
             stats["failures"] += 1
@@ -216,7 +254,7 @@ def play_game(k: int, client: LearnerClient, make_game, seed: int, stats: dict) 
         finally:
             if game is not None:
                 game.close()
-        if not client.stop.is_set():
+        if not client.stop.is_set() and not relaunch:
             time.sleep(min(300, 30 * failures))
 
 
@@ -270,14 +308,18 @@ def main(argv: list[str] | None = None) -> int:
     meta = client.meta
     configure(a, meta)
 
-    def make_game(k: int):
-        return vscom_play.game_for(k, a, replays)
+    def make_game(k: int, level: int | None = None):
+        b = copy.copy(a)
+        if level is not None:
+            b.level = level
+        return vscom_play.game_for(k, b, replays)
 
     stats = {"decisions": 0, "rounds": 0, "failures": 0}
     threads = []
     for k in range(a.games):
+        # One probe game per actor task: process 0's first game (game_offset 0, slot 0).
         th = threading.Thread(target=play_game, args=(k, client, make_game, a.seed, stats),
-                              daemon=True)
+                              kwargs={"probe": a.game_offset + k == 0}, daemon=True)
         th.start()
         threads.append(th)
         time.sleep(2.0)

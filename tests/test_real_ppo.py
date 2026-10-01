@@ -147,6 +147,9 @@ def row(hp1: int, hp2: int, x: float) -> str:
     return ",".join(r[c] for c in HEADER)
 
 
+LAUNCHES: list[tuple[int, int | None]] = []     # every (slot, level) a fake game was launched at
+
+
 class LoopingFakeGame:
     """A game that plays forever: matches of two rounds, each round 7 decisions then a KO."""
 
@@ -155,9 +158,10 @@ class LoopingFakeGame:
     def row(self, hp1: int, hp2: int, x: float) -> str:
         return row(hp1, hp2, x)
 
-    def __init__(self, k: int):
-        self.k = k
+    def __init__(self, k: int, level: int | None = None):
+        self.k, self.level = k, level
         self.stop = threading.Event()
+        LAUNCHES.append((k, level))
 
     def start(self) -> AgentLink:
         link = AgentLink()

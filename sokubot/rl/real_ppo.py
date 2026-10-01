@@ -197,3 +197,61 @@ class Window:
         """-> [H, matchup.N_EXTRA] for the window `push` last returned."""
         pad = self.H - len(self.h)
         return matchup_features(np.stack([self.h[0]] * pad + self.h), self.chars, side)
+
+
+@dataclasses.dataclass
+class Curriculum:
+    """COM difficulty in stages, advanced on the round-win rate against one character.
+
+    The 2026-10-01 gym run trained ~9,500 rounds against the Lunatic Yuyuko and its win rate and
+    damage dealt never moved: a policy that never gets close never experiences an approach that
+    works, so there is nothing for PPO to reinforce. Easier COMs make that experience reachable.
+
+    A stage ends when the last `window` rounds against `character` (-1: everyone) at this stage's
+    level were won at `rate` or better -- or after `max_decisions` regardless, so a stage that is
+    out of reach costs a bounded share of the budget instead of all of it. Rounds from the Lunatic
+    probe games (`probe`) are never counted: they measure the target, they do not gate it.
+    """
+    levels: tuple[int, ...]
+    rate: float = 0.35
+    window: int = 300
+    max_decisions: float = 8e6
+    character: int = 7
+    stage: int = 0
+    start_version: int = 0
+    start_decisions: int = 0
+
+    @property
+    def level(self) -> int:
+        return self.levels[self.stage]
+
+    @property
+    def final(self) -> bool:
+        return self.stage >= len(self.levels) - 1
+
+    def gate(self, rounds: list[dict]) -> tuple[int, float | None]:
+        """-> (rounds counted, their win rate) for the current stage."""
+        sel = [r for r in rounds[-50_000:]
+               if r.get("level") == self.level and not r.get("probe")
+               and r["version"] >= self.start_version
+               and (self.character < 0 or r["opponent"] == self.character)][-self.window:]
+        return len(sel), (sum(r["won"] for r in sel) / len(sel) if sel else None)
+
+    def step(self, rounds: list[dict], version: int, decisions: int) -> str | None:
+        """Advance if the stage is passed or spent -> why, else None."""
+        if self.final:
+            return None
+        n, rate = self.gate(rounds)
+        if n >= self.window and rate is not None and rate >= self.rate:
+            why = f"won {rate:.0%} of the last {n} gated rounds at level {self.level}"
+        elif decisions - self.start_decisions >= self.max_decisions:
+            why = (f"stage cap: {decisions - self.start_decisions:,} decisions at level "
+                   f"{self.level}, gate {n} rounds at {rate if rate is None else round(rate, 3)}")
+        else:
+            return None
+        self.stage += 1
+        self.start_version, self.start_decisions = version, decisions
+        return why
+
+    def state(self) -> dict:
+        return dataclasses.asdict(self)
