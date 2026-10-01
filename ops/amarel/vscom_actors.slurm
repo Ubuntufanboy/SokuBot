@@ -21,6 +21,8 @@ set -uo pipefail
 [ -f "/scratch/$USER/sfe-game-base/th123.exe" ] || { echo "no /scratch/$USER/sfe-game-base"; exit 2; }
 cd ~/SokuBot
 : "${RUN_DIR:?set RUN_DIR}"
+# Actors can start before their learner has made the run dir; the log redirects below need it.
+mkdir -p "$RUN_DIR"
 P=${PROCS:-2}; G=${GAMES:-8}; C=${CPG:-2}; S=${SEED:-0}
 t=${SLURM_ARRAY_TASK_ID:-0}
 echo "== $(date -Is) task $t on $(hostname): $P x $G games at $C cores | cpus $(nproc) | $(cat DEPLOYED)"
