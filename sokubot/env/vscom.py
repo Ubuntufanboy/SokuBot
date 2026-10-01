@@ -61,6 +61,7 @@ class Tick:
     proj: np.ndarray                # [2, K, F]
     hp: tuple[int, int]             # raw HP, FULL_HP = full
     chars: tuple[int, int] = (-1, -1)   # this match's characters, P1 then the COM
+    hand: np.ndarray | None = None      # [2, len(HAND_COLUMNS)] raw card hand; None: old DLL
 
     @property
     def fight(self) -> bool:
@@ -152,10 +153,10 @@ class AgentLink:
         ms, rnd, s1, s2 = (int(x) for x in parts[1:5])
         words = np.array(parts[5:5 + 2 * self.ticks], dtype=np.uint16).reshape(2, self.ticks)
         row = parts[5 + 2 * self.ticks]
-        state, proj = self.parser.parse(row)
+        state, proj, hand = self.parser.parse_full(row)
         cells = row.split(",")
         hp = (int(cells[self._hp_cols[0]]), int(cells[self._hp_cols[1]]))
-        return Tick(ms, rnd, (s1, s2), words, state, proj, hp, self.match[:2])
+        return Tick(ms, rnd, (s1, s2), words, state, proj, hp, self.match[:2], hand)
 
     def send(self, words) -> None:
         assert self._conn is not None, "not connected"
@@ -272,6 +273,7 @@ class PolicyAgent:
     def reset(self) -> None:
         self._s: deque = deque(maxlen=self.H)
         self._p: deque = deque(maxlen=self.H)
+        self._h: deque = deque(maxlen=self.H)
 
     @torch.no_grad()
     def act(self, t: Tick) -> np.ndarray:
@@ -281,8 +283,17 @@ class PolicyAgent:
         s = np.stack([self._s[0]] * pad + list(self._s))
         p = np.stack([self._p[0]] * pad + list(self._p))
         sd = torch.tensor([self.side], dtype=torch.long, device=self.device)
+        x = None
+        if self.obs.n_extra:
+            # The same block, padding and refusal as the training actors' `real_ppo.Window`.
+            from sokubot.rl.matchup import matchup_features
+            if t.hand is None:
+                raise ValueError("this policy reads the card hand, and the game sends none")
+            self._h.append(t.hand)
+            h = np.stack([self._h[0]] * (self.H - len(self._h)) + list(self._h))
+            x = torch.from_numpy(matchup_features(h, t.chars, self.side))[None].to(self.device)
         o = self.obs(torch.from_numpy(s)[None].to(self.device),
-                     torch.from_numpy(p)[None].to(self.device), sd)
+                     torch.from_numpy(p)[None].to(self.device), sd, x)
         act = self.pol(o, sd, sample=self.sample).actions[0].cpu().numpy()   # [ticks, 10]
         return buttons_to_words(act)
 

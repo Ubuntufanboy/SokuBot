@@ -150,6 +150,11 @@ def row(hp1: int, hp2: int, x: float) -> str:
 class LoopingFakeGame:
     """A game that plays forever: matches of two rounds, each round 7 decisions then a KO."""
 
+    header = HEADER
+
+    def row(self, hp1: int, hp2: int, x: float) -> str:
+        return row(hp1, hp2, x)
+
     def __init__(self, k: int):
         self.k = k
         self.stop = threading.Event()
@@ -169,7 +174,7 @@ class LoopingFakeGame:
             f = s.makefile("r")
             send = lambda line: s.sendall((line + "\n").encode())
             send(f"H 2 16 -1 3 {TICKS}")
-            send("C " + ",".join(HEADER))
+            send("C " + ",".join(self.header))
             words = " ".join(["1"] * TICKS + ["16"] * TICKS)
             match = 0
             while not self.stop.is_set():
@@ -179,14 +184,14 @@ class LoopingFakeGame:
                 for rnd in range(2):
                     for i in range(7):
                         send(f"S 2 {rnd} {score[0]} {score[1]} {words} "
-                             + row(10000 - 1000 * i, 10000 - 500 * i, 100.0 + i))
+                             + self.row(10000 - 1000 * i, 10000 - 500 * i, 100.0 + i))
                         if not f.readline():
                             return
                     winner = (match + rnd) % 2
                     score[winner] += 1
                     ms = 5 if rnd == 1 else 3
                     hp = (0, 4000) if winner == 1 else (4000, 0)
-                    send(f"S {ms} {rnd} {score[0]} {score[1]} {words} " + row(*hp, 150.0))
+                    send(f"S {ms} {rnd} {score[0]} {score[1]} {words} " + self.row(*hp, 150.0))
                     if not f.readline():
                         return
         except OSError:
@@ -210,12 +215,13 @@ def make_init(tmp_path) -> tuple:
     return init, rates
 
 
-def run_actor(run_dir, games=2):
+def run_actor(run_dir, games=2, game=None):
     from scripts.vscom_actor import LearnerClient, play_game
     client = LearnerClient(run_dir, "test-actor", refresh_s=0.0)
     client.start()
     stats = {"decisions": 0, "rounds": 0, "failures": 0}
-    ths = [threading.Thread(target=play_game, args=(k, client, LoopingFakeGame, 0, stats),
+    ths = [threading.Thread(target=play_game,
+                            args=(k, client, game or LoopingFakeGame, 0, stats),
                             daemon=True) for k in range(games)]
     for t in ths:
         t.start()

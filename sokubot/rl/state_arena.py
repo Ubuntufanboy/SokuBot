@@ -117,10 +117,15 @@ class StateObs(nn.Module):
     hundred times the size of health and learn that column.
     """
 
-    def __init__(self, s_mu, s_sd, p_mu, p_sd, slots: int, clip: float = 8.0):
+    def __init__(self, s_mu, s_sd, p_mu, p_sd, slots: int, clip: float = 8.0,
+                 n_extra: int = 0):
         super().__init__()
         self.slots = int(slots)
         self.clip = float(clip)
+        # Width of an extra per-step block appended as given (already scaled): the vs-COM policy's
+        # matchup and card-hand features, `rl/matchup.py`. 0 for every simulator policy. Not a
+        # buffer -- a checkpoint carries it as "obs_extra" beside the state dict.
+        self.n_extra = int(n_extra)
         self.register_buffer("s_mu", torch.as_tensor(s_mu, dtype=torch.float32))
         self.register_buffer("s_sd", torch.as_tensor(s_sd, dtype=torch.float32))
         self.register_buffer("p_mu", torch.as_tensor(p_mu, dtype=torch.float32))
@@ -128,11 +133,11 @@ class StateObs(nn.Module):
 
     @property
     def dim(self) -> int:
-        return 2 * N_STATE + 2 * self.slots * N_PROJF
+        return 2 * N_STATE + 2 * self.slots * N_PROJF + self.n_extra
 
     def forward(self, s: torch.Tensor, p: torch.Tensor,
-                side: torch.Tensor) -> torch.Tensor:
-        """s [B,H,2,C], p [B,H,2,K,F], side [B] -> [B,H,dim]."""
+                side: torch.Tensor, extra: torch.Tensor | None = None) -> torch.Tensor:
+        """s [B,H,2,C], p [B,H,2,K,F], side [B], extra [B,H,n_extra] -> [B,H,dim]."""
         B, H = s.shape[0], s.shape[1]
         me = side.view(B, 1, 1, 1)
         s_me = s.gather(2, me.expand(B, H, 1, N_STATE))
@@ -146,9 +151,14 @@ class StateObs(nn.Module):
 
         st = ((torch.cat([s_me, s_th], dim=2) - self.s_mu) / self.s_sd)
         pr = ((torch.cat([p_in, p_out], dim=2) - self.p_mu) / self.p_sd)
-        return torch.cat([st.clamp(-self.clip, self.clip).reshape(B, H, -1),
-                          pr.clamp(-self.clip, self.clip).reshape(B, H, -1)],
-                         dim=-1)
+        parts = [st.clamp(-self.clip, self.clip).reshape(B, H, -1),
+                 pr.clamp(-self.clip, self.clip).reshape(B, H, -1)]
+        if self.n_extra:
+            if extra is None or extra.shape[-1] != self.n_extra:
+                raise ValueError(f"this observation needs a [B,H,{self.n_extra}] extra block, got "
+                                 f"{None if extra is None else tuple(extra.shape)}")
+            parts.append(extra.to(st.dtype))
+        return torch.cat(parts, dim=-1)
 
 
 def corpus_stats(S: np.ndarray, P: np.ndarray, eps: float = 1e-3):

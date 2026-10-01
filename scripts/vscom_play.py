@@ -102,6 +102,11 @@ def free_display(seed: int) -> int:
     raise RuntimeError("no free X display found")
 
 
+# Cirno's deck: profile1p.pf slot 0, the one the user approved (2026-10-01). The menu-free start
+# does not load it by itself; see --p1-deck-cards.
+CIRNO_DECK = "0,12,13,105,105,105,105,111,111,111,203,203,204,207,207,208,213,213,213,213"
+
+
 def game_for(k: int, a, replays: Path) -> VsComGame:
     g = prepare_game(k, a)
     slot = a.game_offset + k          # node-wide: CPU block and X display must not collide
@@ -123,6 +128,13 @@ def game_for(k: int, a, replays: Path) -> VsComGame:
         # Each game its own opponent schedule when the COM's character is random (-1).
         "SFE_SEED": str(a.seed * 1000 + slot + 1),
     }
+    if getattr(a, "p1_deck_cards", ""):
+        # P1's 20 cards, written over the deck the menu-free start builds (which is NOT the
+        # profile's slot: SFE session.cpp, overrideP1Deck).
+        env["SFE_P1_DECK_CARDS"] = a.p1_deck_cards
+    if getattr(a, "p2_char_weights", ""):
+        # The opponent curriculum: still a random COM character every match, drawn by weight.
+        env["SFE_P2_CHAR_WEIGHTS"] = a.p2_char_weights
     if a.capture or a.video:
         # Record the matches: the capture CSV of every tick (and the video with --video), in
         # SFE_OUT/<replay id>/ -- one file for all of this game's matches, rounds back to back.
@@ -276,6 +288,11 @@ def main(argv: list[str] | None = None) -> int:
                     help="index of this run's first game among all runs sharing the node; each "
                          "game takes CPU block and X display block (offset + k)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--p1-deck-cards", default=CIRNO_DECK,
+                    help="P1's 20 card ids, comma-separated; empty: the game's own build")
+    ap.add_argument("--p2-char-weights", default="",
+                    help="20 comma-separated weights for the COM's character when --p2-char -1 "
+                         "(the DLL's SFE_P2_CHAR_WEIGHTS); empty: uniform")
     ap.add_argument("--capture", action="store_true",
                     help="record every tick's capture row (work/out<k>/<id>/inputs.csv*)")
     ap.add_argument("--video", action="store_true", help="also record video.mp4 (implies --capture)")

@@ -76,7 +76,7 @@ class LearnerClient(threading.Thread):
                     self.meta = w["meta"]
                     obs = StateObs(np.zeros(33, np.float32), np.ones(33, np.float32),
                                    np.zeros(7, np.float32), np.ones(7, np.float32),
-                                   self.meta["slots"])
+                                   self.meta["slots"], n_extra=self.meta.get("obs_extra", 0))
                     obs.load_state_dict(self.meta["obs"])
                     self.obs = obs.eval()
                 wt = recv_msg(s)
@@ -140,10 +140,13 @@ class LearnerClient(threading.Thread):
                     pass
 
 
-def observe(obs: StateObs, s: np.ndarray, p: np.ndarray) -> np.ndarray:
+def observe(obs: StateObs, win: Window, t) -> np.ndarray:
+    """Push tick `t` into the round's window -> the policy's observation [H, dim]."""
+    s, p = win.push(t)
+    x = torch.from_numpy(win.features())[None] if obs.n_extra else None
     side = torch.zeros(1, dtype=torch.long)
     with torch.no_grad():
-        return obs(torch.from_numpy(s)[None], torch.from_numpy(p)[None], side)[0].numpy()
+        return obs(torch.from_numpy(s)[None], torch.from_numpy(p)[None], side, x)[0].numpy()
 
 
 def sample(pol: SokuPolicy, o: np.ndarray, sigma: float, gen: torch.Generator):
@@ -170,13 +173,13 @@ def play_game(k: int, client: LearnerClient, make_game, seed: int, stats: dict) 
             game = make_game(k)
             env = VsComEnv(game.start(), timeout=120.0)
             builder = SegmentBuilder(meta["segment"], cfg)
-            win = Window(meta["history"], meta["slots"])
+            win = Window(meta["history"], meta["slots"], extra=client.obs.n_extra > 0)
             failures = 0
             while not client.stop.is_set():
                 win.reset()
                 t = env.reset()
                 start, n = t.score, 0
-                o = observe(client.obs, *win.push(t))
+                o = observe(client.obs, win, t)
                 while True:
                     version, pol = client.current
                     act, lp = sample(pol, o, meta["jitter_sigma"], gen)
@@ -194,7 +197,7 @@ def play_game(k: int, client: LearnerClient, make_game, seed: int, stats: dict) 
                             "score": list(t2.score), "version": version})
                         o_next = o                     # unused: the step is terminal
                     else:
-                        o_next = observe(client.obs, *win.push(t2))
+                        o_next = observe(client.obs, win, t2)
                     builder.add(o, act, lp, t.state, t2.state, joint_from_words(t2.words),
                                 out, terminal, version)
                     if builder.full():
@@ -252,6 +255,8 @@ def main(argv: list[str] | None = None) -> int:
     meta = client.meta
     # vscom_play's launcher, configured from the learner: the opponent schedule, the level.
     a.level, a.p2_char, a.p1_char, a.p1_deck = meta["level"], meta["p2_char"], 16, 0
+    a.p2_char_weights = meta.get("p2_char_weights", "")
+    a.p1_deck_cards = meta.get("p1_deck_cards", "")
 
     def make_game(k: int):
         return vscom_play.game_for(k, a, replays)

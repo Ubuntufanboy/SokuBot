@@ -413,8 +413,20 @@ class RowParser:
         self.slots = n_proj_slots(cols)
         self.path = path
 
+        # The card hand, when the capture carries it (SFE 2026-10-01 onwards): its column indices
+        # [2, len(HAND_COLUMNS)], or None for an older DLL.
+        self.hand_idx = (np.array([[self.index[f"p{i}_{c}"] for c in HAND_COLUMNS]
+                                   for i in (1, 2)])
+                         if all(f"p{i}_{c}" in self.index for i in (1, 2) for c in HAND_COLUMNS)
+                         else None)
+
     def parse(self, row: str) -> tuple[np.ndarray, np.ndarray]:
         """-> (state [2, C], proj [2, slots, F]) for one row."""
+        state, proj, _ = self.parse_full(row)
+        return state, proj
+
+    def parse_full(self, row: str) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+        """-> (state [2, C], proj [2, slots, F], hand [2, len(HAND_COLUMNS)] raw or None)."""
         cells = row.strip().split(",")
         if len(cells) != self.width:
             raise ValueError(f"{self.path}: row has {len(cells)} fields, header {self.width}")
@@ -422,7 +434,22 @@ class RowParser:
         idx = self.index
         state, proj, _ = _channels(lambda name: arr[idx[name]:idx[name] + 1], 1, self.slots,
                                    self.path)
-        return state[0], proj[0]
+        hand = arr[self.hand_idx] if self.hand_idx is not None else None
+        return state[0], proj[0], hand
+
+
+# --- the card hand ------------------------------------------------------------
+#
+# Appended to the capture row 2026-10-01 (SFE player_state.hpp, THE CARD HAND), for the vs-COM
+# policy. NOT a state channel: STATE_CHANNELS is the simulator's contract, and the simulator, the
+# bank and its fingerprints know nothing of cards. Raw game units per player, in this order; card k
+# is the k-th from the one the card button uses, and slots at or past `hand_n` are zero.
+MAX_HAND = 5
+HAND_COLUMNS: tuple[str, ...] = (
+    "card_gauge", "card_count", "card_slots", "hand_n",
+    *(f"hand{k}_{f}" for k in range(MAX_HAND) for f in ("id", "cost")),
+)
+HAND = {name: i for i, name in enumerate(HAND_COLUMNS)}
 
 
 # --- the camera, and the world -> screen map it makes possible --------------

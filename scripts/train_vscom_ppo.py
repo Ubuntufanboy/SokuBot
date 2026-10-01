@@ -41,6 +41,7 @@ import torch
 from sokubot.rl.grpo import ButtonRateFloor, EntropyFloor
 from sokubot.rl.policy import SokuPolicy
 from sokubot.rl.policy_io import load_agent
+from scripts.vscom_play import CIRNO_DECK
 from sokubot.rl.ppo import PPOConfig, ppo_update
 from sokubot.rl.real_ppo import PROTOCOL, recv_msg, send_msg
 from sokubot.rl.state_critic import StateCritic, lambda_returns
@@ -207,6 +208,11 @@ def main(argv: list[str] | None = None) -> int:
                     help="frames of timing noise on executed actions, as in the simulator arena")
     ap.add_argument("--level", type=int, default=3)
     ap.add_argument("--p2-char", type=int, default=-1, help="-1: a random COM character per match")
+    ap.add_argument("--p1-deck-cards", default=None,
+                    help="P1's 20 card ids (default: vscom_play.CIRNO_DECK); '' for the game's own")
+    ap.add_argument("--p2-char-weights", default="",
+                    help="with --p2-char -1: 20 comma-separated weights for the COM's character "
+                         "(the opponent curriculum); empty: uniform")
     ap.add_argument("--ckpt-every", type=int, default=20, help="updates")
     ap.add_argument("--snapshot-minutes", type=float, default=30.0)
     ap.add_argument("--stop-after-hours", type=float, default=0.0)
@@ -278,7 +284,9 @@ def main(argv: list[str] | None = None) -> int:
 
     meta = {"history": H, "ticks": ticks, "slots": slots, "obs": obs.state_dict(),
             "obs_dim": obs.dim, "segment": a.segment, "jitter_sigma": cfg.jitter_sigma,
-            "reward": reward_cfg, "level": a.level, "p2_char": a.p2_char}
+            "reward": reward_cfg, "level": a.level, "p2_char": a.p2_char,
+            "p2_char_weights": a.p2_char_weights, "obs_extra": obs.n_extra,
+            "p1_deck_cards": CIRNO_DECK if a.p1_deck_cards is None else a.p1_deck_cards}
     hub = Hub(meta)
     hub.publish(version, policy)
     addr = listen(hub, a.run_dir)
@@ -311,6 +319,7 @@ def main(argv: list[str] | None = None) -> int:
     def snapshot() -> None:
         atomic_save({"policy": {k: v.cpu() for k, v in policy.state_dict().items()},
                      "obs": obs.state_dict(), "history": H, "ticks": ticks, "slots": slots,
+                     "obs_extra": obs.n_extra, "obs_spec": init_meta.get("obs_spec"),
                      "version": version, "decisions": decisions, "init": str(init_path)},
                     a.run_dir / f"policy_v{version:06d}.pt")
 
