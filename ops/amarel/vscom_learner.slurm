@@ -37,7 +37,11 @@ echo "== $(date -Is) job ${SLURM_JOB_ID} restart ${SLURM_RESTART_COUNT:-0} on $(
 echo "== deployed: $(cat DEPLOYED 2>/dev/null || echo UNKNOWN)"
 nvidia-smi ${CUDA_VISIBLE_DEVICES:+--id=$CUDA_VISIBLE_DEVICES} --query-gpu=name,memory.total --format=csv,noheader || true
 export PYTHONUNBUFFERED=1 OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK:-8}
-srun ~/venvs/sokubot/bin/python -m scripts.train_vscom_ppo "$@"
+# Actors dial the InfiniBand address when the node has one: the hostname resolves to Ethernet,
+# which is 1 Gb/s on some GPU nodes -- too slow to broadcast the weights to 160 actors.
+IB=$(ip -4 -o addr show ib0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+echo "== advertise ${IB:-$(hostname)}"
+srun ~/venvs/sokubot/bin/python -m scripts.train_vscom_ppo ${IB:+--advertise-host "$IB"} "$@"
 rc=$?
 echo "== $(date -Is) learner exited ${rc}"
 if [ "$rc" -eq 99 ] && [ "${SLURM_RESTART_COUNT:-0}" -lt "${MAX_REQUEUES:-30}" ]; then

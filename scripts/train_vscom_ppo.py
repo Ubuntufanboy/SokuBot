@@ -132,14 +132,17 @@ def serve(conn: socket.socket, peer, hub: Hub) -> None:
         conn.close()
 
 
-def listen(hub: Hub, run_dir: Path) -> str:
+def listen(hub: Hub, run_dir: Path, advertise: str = "") -> str:
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("0.0.0.0", 0))
     srv.listen(256)
     nonce = os.urandom(8).hex()
     hub.meta["nonce"] = nonce            # actors check it against the address file they read
-    addr = f"{socket.gethostname()} {srv.getsockname()[1]} {nonce}"
+    # The address actors dial. The hostname resolves to the node's Ethernet, and some GPU nodes
+    # have only 1 Gb/s there (gpu015, 2026-10-01: a third of the actors' data arrived stale); the
+    # job script passes the InfiniBand address instead when the node has one.
+    addr = f"{advertise or socket.gethostname()} {srv.getsockname()[1]} {nonce}"
     tmp = run_dir / "learner.addr.tmp"
     tmp.write_text(addr + "\n")
     os.replace(tmp, run_dir / "learner.addr")
@@ -237,6 +240,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--done-linger", type=float, default=30.0,
                     help="seconds to keep serving after the budget, so every actor hears `done`")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--advertise-host", default="",
+                    help="host or IP actors connect to (default: this host's name)")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args(argv)
     dev = a.device
@@ -315,7 +320,7 @@ def main(argv: list[str] | None = None) -> int:
             "p1_deck_cards": CIRNO_DECK if a.p1_deck_cards is None else a.p1_deck_cards}
     hub = Hub(meta)
     hub.publish(version, policy)
-    addr = listen(hub, a.run_dir)
+    addr = listen(hub, a.run_dir, a.advertise_host)
     cfg_rec = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(a).items()}
     (a.run_dir / "config.json").write_text(json.dumps(
         {"args": cfg_rec, "init": str(init_path), "address": addr}, indent=1))
