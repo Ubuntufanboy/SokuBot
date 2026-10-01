@@ -516,8 +516,13 @@ class EntropyFloor:
             return {"alpha": 0.0, "floor": float("nan"), "ent_violation": 0.0}
         # Relative violation, so `entropy_lr` means the same thing whatever the
         # action space's entropy scale happens to be.
-        loss = self.log_alpha.clamp(max=self.cfg.max_log_alpha) * (
-            (entropy - self.floor) / max(abs(self.floor), 1e-6))
+        # The gradient is taken on the RAW multiplier and the bounds are applied
+        # after the step (projected ascent). Differentiating through clamp()
+        # instead freezes the dual on a bound: torch 2.14 gives clamp a zero
+        # gradient AT the boundary (2.11 gave 1), so a multiplier sitting on one
+        # can never leave it. ButtonRateFloor starts on its lower bound and sat
+        # there through every Amarel run until 2026-10-01.
+        loss = self.log_alpha * ((entropy - self.floor) / max(abs(self.floor), 1e-6))
         self.opt.zero_grad(set_to_none=True)
         loss.backward()
         self.opt.step()
@@ -595,7 +600,10 @@ class ButtonRateFloor:
 
     def update(self, rates: torch.Tensor) -> dict:
         excess = self.excess(rates).detach()
-        loss = -(self.log_alpha.clamp(self.lo, self.hi) * excess).sum()
+        # Raw multiplier, bounds after the step: see EntropyFloor.update. With
+        # clamp() inside the loss this dual never moved on torch 2.14, because
+        # it starts AT `lo`, where clamp's gradient is zero.
+        loss = -(self.log_alpha * excess).sum()
         self.opt.zero_grad(set_to_none=True)
         loss.backward()
         self.opt.step()
