@@ -26,7 +26,9 @@ set -uo pipefail
 cd ~/SokuBot
 # The same check for any node not excluded above: home must be the login node's, so the code
 # deployed at submit time must be the code here. Submit with DEPLOYED_EXPECT="$(cat ~/SokuBot/DEPLOYED)".
-if [ -n "${DEPLOYED_EXPECT:-}" ] && [ "$(cat DEPLOYED 2>/dev/null)" != "$DEPLOYED_EXPECT" ]; then
+# First start only: a requeue after a later sync legitimately runs newer code.
+if [ "${SLURM_RESTART_COUNT:-0}" -eq 0 ] && [ -n "${DEPLOYED_EXPECT:-}" ] \
+        && [ "$(cat DEPLOYED 2>/dev/null)" != "$DEPLOYED_EXPECT" ]; then
     echo "== $(hostname): home is not the submit host's (DEPLOYED '$(cat DEPLOYED 2>/dev/null)'," \
          "expected '$DEPLOYED_EXPECT'); refusing to start" | tee -a ~/sokubot-runs/learner-fs-refusals.txt
     exit 3

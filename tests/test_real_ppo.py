@@ -244,6 +244,7 @@ def test_learner_and_actor_train_to_the_budget_and_resume(tmp_path):
     assert any(r["match_over"] for r in ck["rounds"])
     lines = [json.loads(l) for l in (run / "log.jsonl").read_text().splitlines()]
     assert lines[-1]["version"] == ck["version"]
+    assert all(l["samples"] >= 32 for l in lines)          # every update is a full fresh batch
     client.stop.wait(60)                                   # told `done` on the next ack
     assert client.stop.is_set()
     snaps = list(run.glob("policy_v*.pt"))

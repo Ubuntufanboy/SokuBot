@@ -327,19 +327,30 @@ def main(argv: list[str] | None = None) -> int:
     while decisions < a.budget:
         if a.stop_after_hours and time.time() - t_start > a.stop_after_hours * 3600:
             stop["why"] = "stop-after-hours"
-        segs = hub.take(a.batch, stop)
+        # A FULL batch of fresh segments, topped up across takes. Updating on whatever survived the
+        # staleness filter is a spiral: small batches make updates fast, fast updates make the
+        # actors' weights (refreshed every few seconds) stale, so the next batch is smaller still.
+        # The gym run vscom-gymhand-s1 (2026-10-01) fell into it at scale-out and spent 2,000
+        # updates on 256-2,600 samples each, dropping ~500k segments.
+        fresh: list[dict] = []
+        lag: list[int] = []
+        need = a.batch
+        while need > 0 and not stop["why"]:
+            for s in hub.take(need, stop):
+                age = version - int(s["version"].min())
+                lag.append(age)
+                if age <= a.max_stale:
+                    fresh.append(s)
+                    need -= len(s["reward"])
+                else:
+                    dropped += 1
         if stop["why"]:
-            for s in segs:
+            for s in fresh:
                 hub.add(s)
             print(f"stopping ({stop['why']}) at version {version}: checkpoint, exit 99", flush=True)
             save()
             rc = 99
             break
-        fresh = [s for s in segs if int(s["version"].min()) >= version - a.max_stale]
-        lag = [version - int(s["version"].min()) for s in segs]
-        dropped += len(segs) - len(fresh)
-        if not fresh:
-            continue
         t0 = time.time()
         batch = batch_from(fresh, critic, cfg, dev)
         stats = ppo_update(policy, critic, opt, critic_opt, batch, cfg, reference, rng, sched,
