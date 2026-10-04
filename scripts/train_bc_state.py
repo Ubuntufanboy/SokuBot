@@ -50,15 +50,20 @@ def window_index(i: torch.Tensor, r0: torch.Tensor, H: int) -> torch.Tensor:
 
 
 def bc_obs(obs: StateObs, bank: dict, i: torch.Tensor, H: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """-> (z [B, H, obs.dim], side [B]) for decisions i."""
+    """-> (z [B, H, obs.dim], side [B]) for decisions i, on `obs`'s device.
+
+    The bank may live on the host (it is 18 GB -- more than a 24 GB card can spare): indices are
+    taken where the bank is, and only the gathered batch moves to the device."""
+    dev = obs.s_mu.device
+    i = i.to(bank["R0"].device)
     ii = window_index(i, bank["R0"], H)
     B = len(i)
-    side = bank["side"][i]
-    chars = bank["chars"][i]
-    hand = bank["H"][ii].reshape(B * H, 2, -1)
+    side = bank["side"][i].to(dev)
+    chars = bank["chars"][i].to(dev)
+    hand = bank["H"][ii].to(dev).reshape(B * H, 2, -1)
     extra = matchup_features_torch(hand, chars.repeat_interleave(H, 0),
                                    side.repeat_interleave(H, 0)).reshape(B, H, -1)
-    z = obs(bank["S"][ii].float(), bank["P"][ii].float(), side, extra)
+    z = obs(bank["S"][ii].to(dev).float(), bank["P"][ii].to(dev).float(), side, extra)
     return z, side
 
 
@@ -113,25 +118,27 @@ def main(argv: list[str] | None = None) -> int:
     s_sd, p_sd = np.maximum(s_sd, 1e-3), np.maximum(p_sd, 1e-3)
     obs = StateObs(s_mu, s_sd, p_mu, p_sd, meta["slots"], n_extra=N_EXTRA).to(dev)
 
-    bank = {k: torch.from_numpy(np.asarray(np_bank[k])).to(dev) for k in ("S", "P", "H", "A", "R0")}
+    # The bank stays in HOST memory (np.array copies, not the read-only memmaps); batches go to
+    # the device. Sampling and window indices are host-side too.
+    bank = {k: torch.from_numpy(np.array(np_bank[k])) for k in ("S", "P", "H", "A", "R0")}
     bank["R0"] = bank["R0"].long()
-    bank["side"] = torch.from_numpy(side_r[rid]).to(dev)
-    bank["chars"] = torch.from_numpy(chars_r[rid]).to(dev)
-    off = torch.tensor([r["offset"] for r in reps], device=dev)
-    cnt = torch.tensor([r["decisions"] for r in reps], device=dev)
-    w_r = torch.tensor([r["weight"] for r in reps], dtype=torch.float64, device=dev)
-    w_tr = torch.where(torch.from_numpy(~val_r).to(dev), w_r, torch.zeros_like(w_r))
-    w_va = torch.where(torch.from_numpy(val_r).to(dev), w_r, torch.zeros_like(w_r))
-    gen = torch.Generator(device=dev).manual_seed(a.seed)
+    bank["side"] = torch.from_numpy(side_r[rid])
+    bank["chars"] = torch.from_numpy(chars_r[rid])
+    off = torch.tensor([r["offset"] for r in reps])
+    cnt = torch.tensor([r["decisions"] for r in reps])
+    w_r = torch.tensor([r["weight"] for r in reps], dtype=torch.float64)
+    w_tr = torch.where(torch.from_numpy(~val_r), w_r, torch.zeros_like(w_r))
+    w_va = torch.where(torch.from_numpy(val_r), w_r, torch.zeros_like(w_r))
+    gen = torch.Generator().manual_seed(a.seed)
 
     def draw(w: torch.Tensor, B: int, g: torch.Generator) -> torch.Tensor:
         r = torch.multinomial(w.float(), B, replacement=True, generator=g)
-        u = torch.rand(B, device=dev, generator=g)
+        u = torch.rand(B, generator=g)
         return off[r] + (u * cnt[r]).long().clamp(max=cnt[r] - 1)
 
     # Cirno's per-tick press rates under the training distribution: the action prior the policy
     # starts from, and the human rates PPO's button ceiling should hold to.
-    i_rates = draw(w_tr, 400_000, torch.Generator(device=dev).manual_seed(a.seed + 1))
+    i_rates = draw(w_tr, 400_000, torch.Generator().manual_seed(a.seed + 1))
     rates = bank["A"][i_rates].float().mean((0, 1)).cpu().numpy()             # [10], BUTTONS order
     lr_p = np.array([1 - rates[2] - rates[3], rates[2], rates[3]])
     ud_p = np.array([1 - rates[0] - rates[1], rates[0], rates[1]])
@@ -142,10 +149,10 @@ def main(argv: list[str] | None = None) -> int:
           flush=True)
 
     # A fixed held-out sample, split looisin2 / everyone else.
-    vgen = torch.Generator(device=dev).manual_seed(a.seed + 2)
+    vgen = torch.Generator().manual_seed(a.seed + 2)
     i_val = draw(w_va, a.val_samples, vgen)
-    dom = torch.from_numpy(np.array([r["player"] == DOMINANT for r in reps])).to(dev)[
-        torch.from_numpy(rid).to(dev)[i_val]]
+    dom = torch.from_numpy(np.array([r["player"] == DOMINANT for r in reps]))[
+        torch.from_numpy(rid)[i_val]].to(dev)
 
     @torch.no_grad()
     def evaluate() -> dict:
@@ -154,13 +161,13 @@ def main(argv: list[str] | None = None) -> int:
         for k in range(0, len(i_val), 8192):
             i = i_val[k:k + 8192]
             z, side = bc_obs(obs, bank, i, HISTORY)
-            lp, _ = policy.log_prob_of(z, side, bank["A"][i].float())
+            lp, _ = policy.log_prob_of(z, side, bank["A"][i].to(dev).float())
             lps.append(lp)
             _, _, btn = policy.logits(z, side)
             probs.append(torch.sigmoid(btn))                               # [b, ticks, 6]
         lp = torch.cat(lps)
         pb = torch.cat(probs)
-        act = bank["A"][i_val].float()[..., list(FREE_BUTTONS)]
+        act = bank["A"][i_val].to(dev).float()[..., list(FREE_BUTTONS)]
         out = {"nll": float(-lp.mean()), "nll_looisin2": float(-lp[dom].mean()),
                "nll_others": float(-lp[~dom].mean())}
         for j, b in enumerate(BUTTONS[4:10]):
@@ -180,7 +187,7 @@ def main(argv: list[str] | None = None) -> int:
     for step in range(1, a.steps + 1):
         i = draw(w_tr, a.batch, gen)
         z, side = bc_obs(obs, bank, i, HISTORY)
-        lp, _ = policy.log_prob_of(z, side, bank["A"][i].float())
+        lp, _ = policy.log_prob_of(z, side, bank["A"][i].to(dev).float())
         loss = -lp.mean()
         opt.zero_grad(set_to_none=True)
         loss.backward()
