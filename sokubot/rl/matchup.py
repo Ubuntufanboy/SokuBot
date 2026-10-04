@@ -80,3 +80,47 @@ def matchup_features(hand: np.ndarray | None, chars, side: int = 0) -> np.ndarra
         if 0 <= int(c) < N_CHARS:
             who[:, j * N_CHARS + int(c)] = 1.0
     return np.concatenate([me, them, who], 1)
+
+
+def _player_torch(h: "torch.Tensor") -> "torch.Tensor":
+    """`_player` for a batch on any device: h [N, len(HAND_COLUMNS)] -> [N, PLAYER_DIM]."""
+    import torch
+    h = h.float()
+    N = h.shape[0]
+    n = h[:, HAND["hand_n"]]
+    count = h[:, HAND["card_count"]]
+    ids = torch.stack([h[:, HAND[f"hand{k}_id"]] for k in range(MAX_HAND)], 1)
+    cost = torch.stack([h[:, HAND[f"hand{k}_cost"]] for k in range(MAX_HAND)], 1)
+    present = torch.arange(MAX_HAND, device=h.device)[None, :] < n[:, None]
+    system = present & (ids <= 20)
+    skill = present & (ids >= 100) & (ids < 200)
+    spell = present & (ids >= 200)
+    slots = torch.stack([present.float(), torch.where(present, cost / 5.0, torch.zeros_like(cost)),
+                         system.float(), skill.float(), spell.float()], -1)
+    castable = (spell[:, 0] & (count >= cost[:, 0])).float()
+    i0 = ids[:, 0].long()
+    b = torch.full_like(i0, CARD_BINS - 1)
+    b = torch.where(i0 <= 20, i0, b)
+    b = torch.where((i0 >= 100) & (i0 < 120), 21 + i0 - 100, b)
+    b = torch.where((i0 >= 200) & (i0 < 240), 41 + i0 - 200, b)
+    active = torch.zeros(N, CARD_BINS, device=h.device)
+    active[present[:, 0], b[present[:, 0]]] = 1.0
+    head = torch.stack([torch.clamp(h[:, HAND["card_gauge"]] / GAUGE_FULL, 0.0, 2.0),
+                        count / 5.0, h[:, HAND["card_slots"]] / 5.0], 1)
+    return torch.cat([head, slots.reshape(N, -1), castable[:, None], active], 1)
+
+
+def matchup_features_torch(hand, chars, side) -> "torch.Tensor":
+    """Batched `matchup_features`, for training: hand [N, 2, len(HAND_COLUMNS)] raw (P1 first),
+    chars [N, 2] (P1, P2), side [N] -> [N, N_EXTRA]. Each row is ego-ordered by its own side --
+    the same numbers `matchup_features` gives one window at a time (tests/test_matchup.py)."""
+    import torch
+    N = hand.shape[0]
+    rows = torch.arange(N, device=hand.device)
+    side = side.long()
+    me, them = _player_torch(hand[rows, side]), _player_torch(hand[rows, 1 - side])
+    who = torch.zeros(N, 2 * N_CHARS, device=hand.device)
+    for j, c in enumerate((chars[rows, side].long(), chars[rows, 1 - side].long())):
+        ok = (c >= 0) & (c < N_CHARS)
+        who[rows[ok], j * N_CHARS + c[ok]] = 1.0
+    return torch.cat([me, them, who], 1)

@@ -179,3 +179,24 @@ def test_an_actor_builds_a_real_launch_from_the_learners_meta(tmp_path, monkeypa
     assert g.env["SFE_P1_DECK_CARDS"] == vscom_play.CIRNO_DECK
     assert g.env["SFE_P2_CHAR"] == "-1" and g.env["SFE_COM_LEVEL"] == "3"
     assert "SFE_AGENT_CAPTURE" not in g.env
+
+
+def test_the_batched_torch_features_are_the_numpy_ones():
+    from sokubot.rl.matchup import matchup_features_torch
+    rng = np.random.default_rng(0)
+    N = 300
+    hand = np.zeros((N, 2, len(HAND_COLUMNS)), np.float32)
+    for i in range(N):
+        for p in (0, 1):
+            k = int(rng.integers(0, MAX_HAND + 1))
+            ids = rng.choice([0, 12, 13, 21, 105, 111, 119, 120, 203, 213, 239, 250, 999], size=k)
+            hand[i, p] = hand_row(int(rng.integers(0, 700)), int(rng.integers(0, 6)),
+                                  int(rng.integers(4, 6)),
+                                  [(int(c), int(rng.integers(0, 6))) for c in ids])
+    chars = rng.integers(-1, N_CHARS, size=(N, 2))
+    side = rng.integers(0, 2, size=N)
+    want = np.stack([matchup_features(hand[i:i + 1], tuple(chars[i]), int(side[i]))[0]
+                     for i in range(N)])
+    got = matchup_features_torch(torch.from_numpy(hand), torch.from_numpy(chars),
+                                 torch.from_numpy(side)).numpy()
+    assert got.shape == want.shape and np.allclose(got, want, atol=1e-6)
