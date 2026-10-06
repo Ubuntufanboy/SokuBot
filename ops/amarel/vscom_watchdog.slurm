@@ -112,6 +112,13 @@ while true; do
                     echo "${SCALED[$r]}" > "$dir/scaled.jobid"
                 fi ;;
         esac
+        # A stall only counts while the run's actors are RUNNING: queued actors (low fair-share)
+        # leave a healthy learner at 0 decisions, and bcppo-s1 was cancelled for exactly that.
+        jobs="${ACTOR0[$r]}${SCALED[$r]:+,${SCALED[$r]}}"
+        if [ "$(squeue -h -t R -j "$jobs" 2>/dev/null | wc -l)" = "0" ]; then
+            LASTCHANGE[$r]=$(date +%s)
+            continue
+        fi
         dec=$(tail -1 "$dir/log.jsonl" 2>/dev/null | $PY -c "import json,sys; print(json.loads(sys.stdin.read())['decisions'])" 2>/dev/null || echo 0)
         now=$(date +%s)
         if [ "$dec" != "${LASTDEC[$r]}" ]; then
