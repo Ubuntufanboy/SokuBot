@@ -141,6 +141,28 @@ def test_ppo_update_takes_the_behaviour_log_probs_when_given():
     assert stats["stale"]["clip_frac"] > 0.9
 
 
+
+def test_a_critic_warmup_update_moves_the_critic_and_not_the_policy():
+    torch.manual_seed(0)
+    H, dim = 2, 16
+    pol = SokuPolicy(dim, H, TICKS)
+    obs = torch.randn(64, H, dim)
+    side = torch.zeros(64, dtype=torch.long)
+    with torch.no_grad():
+        act = pol(obs, side, sample=True).actions
+    batch = {"obs": obs, "act": act, "side": side, "adv": torch.randn(64), "ret": torch.randn(64),
+             "value": torch.zeros(64)}
+    ref = SokuPolicy(dim, H, TICKS); ref.load_state_dict(pol.state_dict())
+    before = {k: v.clone() for k, v in pol.state_dict().items()}
+    c = StateCritic(dim, H)
+    c_before = {k: v.clone() for k, v in c.state_dict().items()}
+    ppo_update(pol, c, torch.optim.SGD(pol.parameters(), lr=0.1),
+               torch.optim.SGD(c.parameters(), lr=0.1), batch, PPOConfig(epochs=1, minibatches=1),
+               ref, np.random.default_rng(0), update_actor=False)
+    assert all(torch.equal(v, before[k]) for k, v in pol.state_dict().items())
+    assert any(not torch.equal(v, c_before[k]) for k, v in c.state_dict().items())
+
+
 # ---- end to end ---------------------------------------------------------------------------------
 def row(hp1: int, hp2: int, x: float) -> str:
     r = _row(p1_hp=str(hp1), p2_hp=str(hp2), p1_x=f"{x:.3f}")

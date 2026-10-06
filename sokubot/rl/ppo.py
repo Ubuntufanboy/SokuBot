@@ -217,8 +217,13 @@ def assemble(traj: dict, critic: StateCritic, cfg: PPOConfig, both_chairs: bool)
 # --------------------------------------------------------------------------------------------
 def ppo_update(policy: SokuPolicy, critic: StateCritic, opt, critic_opt, batch: dict,
                cfg: PPOConfig, reference: SokuPolicy, rng: np.random.Generator,
-               sched=None, ent_alpha: float = 0.0, button_floor=None) -> dict:
+               sched=None, ent_alpha: float = 0.0, button_floor=None,
+               update_actor: bool = True) -> dict:
     """Clipped PPO over minibatches for `cfg.epochs`, stopping early past `cfg.target_kl`.
+
+    `update_actor=False` fits only the critic: a warm-up for a policy that starts good (a BC
+    prior) and a critic that starts random, whose first advantages are noise the policy would
+    otherwise follow.
 
     `grpo_loss` does the actor objective, called on [n, 1]-shaped slices so its per-step alive mask
     is all ones. The critic is fitted to the same lambda-returns the advantages were built from.
@@ -249,20 +254,23 @@ def ppo_update(policy: SokuPolicy, critic: StateCritic, opt, critic_opt, batch: 
             traj = {"obs": batch["obs"][idx][:, None], "side": batch["side"][idx],
                     "mine": batch["act"][idx][:, None],
                     "alive": torch.ones(n, 1, device=idx.device)}
-            loss, st = grpo_loss(policy, traj, batch["adv"][idx][:, None],
-                                 old_logp[idx][:, None], cfg, ref_logp[idx][:, None],
-                                 ent_alpha=ent_alpha, button_floor=button_floor)
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            gn = torch.nn.utils.clip_grad_norm_(policy.parameters(), cfg.grad_clip)
-            if not (torch.isfinite(loss) and torch.isfinite(gn)):
-                # One non-finite minibatch would write NaN into every weight. Skip it.
-                skipped += 1
+            if update_actor:
+                loss, st = grpo_loss(policy, traj, batch["adv"][idx][:, None],
+                                     old_logp[idx][:, None], cfg, ref_logp[idx][:, None],
+                                     ent_alpha=ent_alpha, button_floor=button_floor)
                 opt.zero_grad(set_to_none=True)
+                loss.backward()
+                gn = torch.nn.utils.clip_grad_norm_(policy.parameters(), cfg.grad_clip)
+                if not (torch.isfinite(loss) and torch.isfinite(gn)):
+                    # One non-finite minibatch would write NaN into every weight. Skip it.
+                    skipped += 1
+                    opt.zero_grad(set_to_none=True)
+                else:
+                    opt.step()
+                    if sched is not None:
+                        sched.step()
             else:
-                opt.step()
-                if sched is not None:
-                    sched.step()
+                st, gn = {"kl": 0.0}, torch.zeros(())
             closs = critic.loss(batch["obs"][idx], batch["ret"][idx]).mean()
             critic_opt.zero_grad(set_to_none=True)
             closs.backward()

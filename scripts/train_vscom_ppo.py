@@ -209,6 +209,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--target-kl", type=float, default=0.05)
     ap.add_argument("--kl-ref-coef", type=float, default=0.05)
     ap.add_argument("--entropy-floor-frac", type=float, default=0.8)
+    ap.add_argument("--critic-warmup", type=int, default=0,
+                    help="updates that fit only the critic before the policy moves (BC starts)")
     ap.add_argument("--button-tolerance", type=float, default=2.0)
     ap.add_argument("--jitter-sigma", type=float, default=1.0,
                     help="frames of timing noise on executed actions, as in the simulator arena")
@@ -389,7 +391,7 @@ def main(argv: list[str] | None = None) -> int:
         batch = batch_from(fresh, critic, cfg, dev)
         stats = ppo_update(policy, critic, opt, critic_opt, batch, cfg, reference, rng, sched,
                            ent_alpha=float(ent_floor.alpha) if ent_floor else 0.0,
-                           button_floor=btn_floor)
+                           button_floor=btn_floor, update_actor=version >= a.critic_warmup)
         if ent_floor is not None and "entropy" in stats:
             if ent_floor.floor is None:
                 ent_floor.set_floor_from(stats["entropy"])
