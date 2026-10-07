@@ -191,6 +191,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--match-timeout", type=float, default=1800)
     ap.add_argument("--char", type=int, default=None, help="always this opponent")
     ap.add_argument("--once", action="store_true")
+    ap.add_argument("--interval", type=float, default=600,
+                    help="seconds between match starts: fewer slots and less asset churn")
     a = ap.parse_args(argv)
     a.games = a.out / "games"
     a.games.mkdir(parents=True, exist_ok=True)
@@ -198,6 +200,7 @@ def main(argv: list[str] | None = None) -> int:
     runs = [r for r in a.runs.split(",") if r]
     k, fails = 0, 0
     while True:
+        t_start = time.time()
         cands = [(r, newest_snapshot(a.root / f"vscom-{r}")) for r in runs]
         cands = [(r, s) for r, s in cands if s is not None]
         run, snap = cands[k % len(cands)] if cands else (a.fallback,
@@ -221,6 +224,7 @@ def main(argv: list[str] | None = None) -> int:
         prune(a.games)
         if a.once:
             return 0 if fails == 0 else 1
+        time.sleep(max(0.0, a.interval - (time.time() - t_start)))
 
 
 if __name__ == "__main__":

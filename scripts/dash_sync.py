@@ -93,7 +93,7 @@ def pull(a) -> int:
         name = g["video"]
         if name in st["uploads"]:
             continue
-        local = out / "videos" / name
+        local = a.videos / name
         local.parent.mkdir(parents=True, exist_ok=True)
         if not local.exists():
             r = subprocess.run(["scp", "-q", "-o", "ConnectTimeout=15",
@@ -145,7 +145,7 @@ def forget(a) -> int:
     st = load_state(a.out)
     for n in a.files.split(","):
         st["uploads"].pop(n.strip(), None)
-        (a.out / "videos" / n.strip()).unlink(missing_ok=True)
+        (a.videos / n.strip()).unlink(missing_ok=True)
     save_state(a.out, st)
     return 0
 
@@ -155,9 +155,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("cmd", choices=("pull", "record", "forget"))
     ap.add_argument("--out", type=Path, default=Path("~/sokubot-dash").expanduser())
     ap.add_argument("--runs", default=RUNS)
+    ap.add_argument("--videos", type=Path, default=None,
+                    help="where downloaded videos wait for upload (default <out>/videos); a folder the "
+                         "uploading session may read lets one call upload them all")
     ap.add_argument("--uploads", default="", help="record: JSON {local path: {id, url}}")
     ap.add_argument("--files", default="", help="forget: comma-separated video file names")
     a = ap.parse_args(argv)
+    a.videos = a.videos or a.out / "videos"
     return {"pull": pull, "record": record, "forget": forget}[a.cmd](a)
 
 
