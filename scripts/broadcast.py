@@ -47,36 +47,63 @@ def last_recorded(games: Path) -> dict[int, float]:
 
 
 def ffmpeg(rootfs: Path, workdir: Path, args: list[str]) -> subprocess.CompletedProcess:
-    """The sandbox rootfs's ffmpeg/ffprobe (the host has none), with `workdir` at /w."""
+    """The sandbox rootfs's ffmpeg/ffprobe (the host has none), with `workdir` at /tmp/w (the rootfs
+    is read-only, so a new top-level mount point cannot be made)."""
     return subprocess.run(["bwrap", "--ro-bind", str(rootfs), "/", "--proc", "/proc", "--dev", "/dev",
-                           "--tmpfs", "/tmp", "--bind", str(workdir), "/w", *args],
+                           "--tmpfs", "/tmp", "--bind", str(workdir), "/tmp/w", *args],
                           capture_output=True, text=True, timeout=1800)
 
 
-def transcode(rootfs: Path, src: Path, dst: Path) -> dict:
-    """SFE's capture video (libx264rgb, fragmented) -> H.264 4:2:0 with the index up front."""
-    w = dst.parent
-    shutil.copy2(src, w / "in.mp4")
-    for crf in (30, 34, 38):
-        r = ffmpeg(rootfs, w, ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i",
-                               "/w/in.mp4", "-an", "-c:v", "libx264", "-preset", "veryfast",
-                               "-crf", str(crf), "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-                               "/w/out.mp4"])
-        if r.returncode != 0:
-            raise RuntimeError(f"ffmpeg: {r.stderr.strip()[-400:]}")
-        if (w / "out.mp4").stat().st_size <= MAX_BYTES:
-            break
-    probe = ffmpeg(rootfs, w, ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
-                               "-show_entries", "stream=nb_read_packets,r_frame_rate,width,height:"
-                               "format=duration", "-of", "json", "/w/out.mp4"])
-    info = json.loads(probe.stdout or "{}")
-    shutil.move(w / "out.mp4", dst)
-    (w / "in.mp4").unlink(missing_ok=True)
+def probe(rootfs: Path, w: Path, name: str) -> dict:
+    p = ffmpeg(rootfs, w, ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
+                           "-show_entries", "stream=nb_read_packets,r_frame_rate,width,height:"
+                           "format=duration", "-of", "json", f"/tmp/w/{name}"])
+    info = json.loads(p.stdout or "{}")
     st = (info.get("streams") or [{}])[0]
     return {"duration_s": float(info.get("format", {}).get("duration", 0) or 0),
-            "video_frames": int(st.get("nb_read_packets", 0) or 0),
-            "fps": st.get("r_frame_rate"), "width": st.get("width"), "height": st.get("height"),
-            "bytes": dst.stat().st_size, "crf": crf}
+            "frames": int(st.get("nb_read_packets", 0) or 0), "fps": st.get("r_frame_rate"),
+            "width": st.get("width"), "height": st.get("height")}
+
+
+# SFE's capture frames are stored BOTTOM-UP (OpenGL readback) and squeezed from the game's 640x480
+# to 480x480: flip them, and tag the pixels 4:3 so players show 640x480 without storing more.
+# 30 fps keeps the game's speed at half the bits. The animated stages compress poorly (a 5-minute
+# match was 23 MB at crf 33), so the bitrate is set from the match's length to fit MAX_BYTES, in two
+# passes for the best quality at that size.
+VF = "vflip,fps=30,setsar=4/3"
+
+
+def transcode(rootfs: Path, src: Path, dst: Path) -> dict:
+    """SFE's capture video (libx264rgb, fragmented, flipped) -> browser H.264 under MAX_BYTES."""
+    w = dst.parent
+    shutil.copy2(src, w / "in.mp4")
+    source = probe(rootfs, w, "in.mp4")
+    secs = source["duration_s"] or source["frames"] / 60 or 300
+    kbps = min(1500, int(0.92 * MAX_BYTES * 8 / secs / 1000))
+    for _ in range(3):
+        common = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", "/tmp/w/in.mp4",
+                  "-an", "-vf", VF, "-c:v", "libx264", "-preset", "slow", "-b:v", f"{kbps}k",
+                  "-pix_fmt", "yuv420p", "-passlogfile", "/tmp/w/x264"]
+        for args in (common + ["-pass", "1", "-f", "mp4", "/dev/null"],
+                     common + ["-pass", "2", "-movflags", "+faststart", "/tmp/w/out.mp4"]):
+            r = ffmpeg(rootfs, w, args)
+            if r.returncode != 0 and not (w / "out.mp4").exists() and "-pass" in args \
+                    and args[args.index("-pass") + 1] == "2":
+                raise RuntimeError(f"ffmpeg: {r.stderr.strip()[-400:]}")
+        if (w / "out.mp4").exists() and (w / "out.mp4").stat().st_size <= MAX_BYTES:
+            break
+        kbps = int(kbps * 0.85)
+    if not (w / "out.mp4").exists():
+        raise RuntimeError("ffmpeg wrote no output")
+    out = probe(rootfs, w, "out.mp4")
+    shutil.move(w / "out.mp4", dst)
+    for f in w.glob("in.mp4"):
+        f.unlink()
+    for f in w.glob("x264*"):
+        f.unlink()
+    return {"duration_s": out["duration_s"], "video_frames": out["frames"], "fps": out["fps"],
+            "source_frames": source["frames"], "width": 640, "height": 480,
+            "bytes": dst.stat().st_size, "kbps": kbps}
 
 
 def capture_frames(cap_dir: Path) -> int:
@@ -183,8 +210,8 @@ def main(argv: list[str] | None = None) -> int:
             rec = one_match(a, run, snap, char)
             fails = 0
             print(f"  {'WIN' if rec['won'] else 'loss'} {rec['score']} | {rec['duration_s']:.0f} s of "
-                  f"video, {rec['video_frames']} frames vs {rec['capture_frames']} capture rows, "
-                  f"{rec['bytes'] / 1e6:.1f} MB (crf {rec['crf']}), {rec['wall_s']} s wall", flush=True)
+                  f"video, {rec['source_frames']} source frames vs {rec['capture_frames']} capture rows, "
+                  f"{rec['bytes'] / 1e6:.1f} MB at {rec['kbps']} kb/s, {rec['wall_s']} s wall", flush=True)
         except Exception as e:                     # noqa: BLE001 -- one bad match, keep going
             fails += 1
             print(f"  failed ({fails}): {type(e).__name__}: {e}", flush=True)
