@@ -93,6 +93,12 @@ class LearnerClient(threading.Thread):
                       flush=True)
                 return s
             except (OSError, ConnectionError, ValueError, EOFError) as e:
+                if (self.run_dir / "DONE").exists():
+                    # Started after the learner finished (a queued array task): no one will ever
+                    # answer. 13 bcppo-s0 tasks sat here on ~440 cores, 2026-10-06.
+                    print(f"[{self.actor_id}] the run is already DONE; exiting", flush=True)
+                    self.stop.set()
+                    break
                 print(f"[{self.actor_id}] learner not reachable ({e}); retrying", flush=True)
                 time.sleep(10)
         raise ConnectionError("stopped")
@@ -302,9 +308,13 @@ def main(argv: list[str] | None = None) -> int:
 
     client = LearnerClient(a.run_dir, actor_id)
     client.start()
-    if not client.ready.wait(timeout=3600):
-        print("no learner within an hour; giving up", flush=True)
-        return 1
+    t_wait = time.time()
+    while not client.ready.wait(timeout=5):
+        if client.stop.is_set():
+            return 0
+        if time.time() - t_wait > 3600:
+            print("no learner within an hour; giving up", flush=True)
+            return 1
     meta = client.meta
     configure(a, meta)
 

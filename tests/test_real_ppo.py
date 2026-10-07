@@ -294,3 +294,19 @@ def test_learner_and_actor_train_to_the_budget_and_resume(tmp_path):
     ck2 = torch.load(run / "latest.pt", map_location="cpu", weights_only=False)
     assert ck2["version"] > ck["version"] and ck2["decisions"] >= 128
     started["client"].stop.wait(60)
+
+
+def test_an_actor_that_starts_after_the_run_is_done_exits(tmp_path):
+    """A queued array task that starts after the learner finished must not retry a dead address
+    (13 bcppo-s0 tasks did, on ~440 cores, 2026-10-06)."""
+    from scripts.vscom_actor import LearnerClient
+    with socket.socket() as s:                    # a port nobody listens on
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    (tmp_path / "learner.addr").write_text(f"127.0.0.1 {port} abc")
+    (tmp_path / "DONE").write_text("64 decisions, version 2")
+    client = LearnerClient(tmp_path, "late-actor", refresh_s=0.0)
+    t0 = time.time()
+    client.start()
+    assert client.stop.wait(5)
+    assert time.time() - t0 < 5 and not client.ready.is_set()
