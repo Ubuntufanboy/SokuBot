@@ -204,6 +204,10 @@ def main(argv: list[str] | None = None) -> int:
                          "instead of the source run's (for a run that loosens --button-tolerance)")
     ap.add_argument("--button-rates", type=Path, help="JSON list of the corpus's 10 press rates")
     ap.add_argument("--budget", type=float, default=82e6, help="decisions to train on")
+    ap.add_argument("--schedule-budget", type=float, default=0.0,
+                    help="the decision count the lr schedule runs to (default: --budget). Lets a "
+                         "shorter run follow a longer run's lr curve and end early, so it compares "
+                         "with that run's snapshot at its own budget")
     ap.add_argument("--batch", type=int, default=16384, help="decisions per update")
     ap.add_argument("--segment", type=int, default=64, help="decisions per actor segment")
     ap.add_argument("--max-stale", type=int, default=4, help="drop segments this many versions old")
@@ -217,6 +221,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--target-kl", type=float, default=0.05)
     ap.add_argument("--kl-ref-coef", type=float, default=0.05)
     ap.add_argument("--entropy-floor-frac", type=float, default=0.8)
+    ap.add_argument("--ranged-taken", type=float, default=0.0,
+                    help="extra weight on HP lost with the opponent far (state_reward: ranged_taken)")
+    ap.add_argument("--ranged-block", type=float, default=0.0,
+                    help="paid per guard onset with the opponent far (state_reward: ranged_block)")
+    ap.add_argument("--ranged-far", type=float, default=0.3,
+                    help="stage widths: the opponent this far away or more counts as ranged")
     ap.add_argument("--critic-warmup", type=int, default=0,
                     help="updates that fit only the critic before the policy moves (BC starts)")
     ap.add_argument("--button-tolerance", type=float, default=2.0)
@@ -277,7 +287,8 @@ def main(argv: list[str] | None = None) -> int:
         p.requires_grad_(False)
     critic = StateCritic(obs.dim, H)
     rates = json.loads(Path(ck["button_rates_path"] if ck else a.button_rates).read_text())
-    reward_cfg = StateRewardConfig()
+    reward_cfg = StateRewardConfig(ranged_taken=a.ranged_taken, ranged_block=a.ranged_block,
+                                   ranged_far=a.ranged_far)
     cfg = PPOConfig(epochs=a.epochs, minibatches=a.minibatches, lr=a.lr, critic_lr=a.critic_lr,
                     gamma=a.gamma, lam=a.lam, clip_eps=a.clip_eps, target_kl=a.target_kl,
                     kl_ref_coef=a.kl_ref_coef, entropy_floor_frac=a.entropy_floor_frac,
@@ -287,7 +298,10 @@ def main(argv: list[str] | None = None) -> int:
     critic.to(dev)
     opt = torch.optim.AdamW(policy.parameters(), lr=cfg.lr)
     critic_opt = torch.optim.AdamW(critic.parameters(), lr=cfg.critic_lr)
-    total_updates = max(1, int((a.budget - (ck["decisions"] if continuing else 0)) // a.batch))
+    horizon = a.schedule_budget or a.budget
+    if horizon < a.budget:
+        ap.error("--schedule-budget must not be smaller than --budget")
+    total_updates = max(1, int((horizon - (ck["decisions"] if continuing else 0)) // a.batch))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(
         opt, T_max=total_updates * cfg.epochs * cfg.minibatches, eta_min=cfg.lr * 0.05)
     ent_floor = EntropyFloor(cfg, dev) if cfg.entropy_floor_frac > 0 else None
@@ -425,6 +439,10 @@ def main(argv: list[str] | None = None) -> int:
         version += 1
         hub.publish(version, policy)
         n = int(sum(len(s["reward"]) for s in fresh))
+        seg_stats: dict[str, float] = {}
+        for s in fresh:
+            for k, v in s.get("stats", {}).items():
+                seg_stats[k] = seg_stats.get(k, 0.0) + v
         for at in snap_at:
             if decisions < at <= decisions + n:
                 snapshot(f"policy_at_{at / 1e6:g}M.pt")
@@ -458,6 +476,7 @@ def main(argv: list[str] | None = None) -> int:
                "actors": len(hub.actors), "reward_mean": float(batch["ret"].mean()),
                "lr": opt.param_groups[0]["lr"],
                "recent": recent, "elapsed_h": (now - t_start) / 3600, **cur_rec,
+               **{f"{k}_per_dec": v / max(n, 1) for k, v in seg_stats.items()},
                **{k: v for k, v in stats.items() if isinstance(v, (int, float))}}
         last_t, last_dec = now, decisions
         log.write(json.dumps(rec) + "\n")

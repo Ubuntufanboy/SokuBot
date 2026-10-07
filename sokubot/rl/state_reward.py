@@ -165,6 +165,32 @@ class StateRewardConfig:
     # against the running game rather than probed at R^2 0.015.
     crush: float = -0.5
 
+    # ---- ranged: hits taken and blocked while the opponent is far ----
+    #
+    # Added 2026-10-07 from the expert review of the vs-COM bot ("does not respect projectiles:
+    # fly-grazes and never blocks them"; asked for: penalise projectile hits more, reward blocking
+    # them a little more). Measured beforehand (scripts/damage_sources): against the COM zoners
+    # the bot loses 41-66% of its HP with the opponent 0.3 stage widths away or more, Cirno
+    # players in the human replays 6-11%.
+    #
+    # "Ranged" is read off the state alone: the opponent at least `ranged_far` stage widths away
+    # (2-D) at BOTH ends of the step, so whatever lands then is a bullet, a beam or a ranged spell.
+    # Not the projectile slots: storms run past the 8 the policy sees, and beams are not in the
+    # object walk at all; and a dash that closes in during the step is excluded by the second end.
+    #
+    #   ranged_taken  an extra weight (negative) on HP lost in such a step, beside damage_taken:
+    #                 at -0.5 a hit from range costs 1.5x a hit up close. It only ever charges,
+    #                 so it cannot be farmed.
+    #   ranged_block  paid when `guarding` (the game's correct-guard blockstun, not "holding
+    #                 back") turns on in such a step, so a block held through a stream is paid
+    #                 once. This one CAN be farmed by turtling against a spamming COM; spirit and
+    #                 `crush` bound it, and its weight is set against the measured onset rate.
+    #
+    # Both default to 0: every existing run and the evaluation reward are unchanged.
+    ranged_taken: float = 0.0
+    ranged_block: float = 0.0
+    ranged_far: float = 0.3
+
     # Paid once, at the KO step.
     #
     # 1.0, not the 5.0 the probe reward used. A KO is worth about one health
@@ -254,6 +280,24 @@ def _my_buttons(actions: torch.Tensor, side: torch.Tensor) -> torch.Tensor:
     idx = (side * 10)[:, None, None, None] + torch.arange(10, device=actions.device)
     idx = idx.expand(B, actions.shape[1], actions.shape[2], 10)
     return actions.gather(-1, idx)
+
+
+def ranged_events(states: torch.Tensor, side: torch.Tensor,
+                  cfg: StateRewardConfig) -> tuple[torch.Tensor, torch.Tensor]:
+    """[B, T+1, 2, C] -> (my HP lost, my guard onsets), each [B, T], counted only in steps with
+    the opponent `cfg.ranged_far` stage widths away or more at both ends: what the `ranged_taken`
+    and `ranged_block` weights pay on, and what the vs-COM learner logs whatever they are."""
+    mine_hp, _ = _mine_theirs(states, side, CH["hp"])
+    mine_dx, _ = _mine_theirs(states, side, CH["dx"])
+    mine_dy, _ = _mine_theirs(states, side, CH["dy"])
+    mine_gd, _ = _mine_theirs(states, side, CH["guarding"])
+    sep = torch.sqrt(mine_dx ** 2 + mine_dy ** 2)                    # [B, T+1], stage widths
+    far = ((sep[:, :-1] >= cfg.ranged_far) & (sep[:, 1:] >= cfg.ranged_far)).float()
+    # The raw per-step loss, whatever damage_mode says: under "net" the damage term is one lump at
+    # the last live step, and would charge every ranged hit at the wrong time.
+    lost = (mine_hp[:, 1:] - mine_hp[:, :-1]).clamp(max=0.0).abs()
+    onset = ((mine_gd[:, 1:] > 0.5) & (mine_gd[:, :-1] <= 0.5)).float()
+    return lost * far, onset * far
 
 
 def compute_rewards(
@@ -362,9 +406,17 @@ def compute_rewards(
     else:
         r_whiff = torch.zeros_like(r_dealt)
 
+    # ---- ranged: the opponent far at both ends of the step ----
+    if cfg.ranged_taken != 0.0 or cfg.ranged_block != 0.0:
+        lost_far, blocks_far = ranged_events(states, side, cfg)
+        r_ranged = cfg.ranged_taken * lost_far
+        r_rblock = cfg.ranged_block * blocks_far
+    else:
+        r_ranged = r_rblock = torch.zeros_like(r_dealt)
+
     terms = {"dealt": r_dealt, "taken": r_taken, "combo": r_combo,
              "crush": r_crush, "outcome": r_out, "idle": r_idle,
-             "prox": r_prox, "whiff": r_whiff}
+             "prox": r_prox, "whiff": r_whiff, "ranged": r_ranged, "rblock": r_rblock}
     total = sum(terms.values()) * alive
     return total, alive, {k: v * alive for k, v in terms.items()}
 

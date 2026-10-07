@@ -33,9 +33,10 @@ import struct
 import numpy as np
 import torch
 
+from sokubot.data.state import CH
 from sokubot.rl.extra import extra_window
 from sokubot.env.vscom import Tick, words_to_buttons
-from sokubot.rl.state_reward import StateRewardConfig, compute_rewards
+from sokubot.rl.state_reward import StateRewardConfig, compute_rewards, ranged_events
 
 PROTOCOL = 1
 
@@ -95,6 +96,18 @@ def transition_rewards(s0: np.ndarray, s1: np.ndarray, joint: np.ndarray,
     return total[:, 0].numpy()
 
 
+def segment_stats(s0: np.ndarray, s1: np.ndarray, cfg: StateRewardConfig) -> dict[str, float]:
+    """Totals over T transitions (s0, s1 [T, 2, C], P1 the agent), whatever the reward weights:
+    HP lost (bars), HP lost and guard onsets with the opponent far (`state_reward.ranged_events`).
+    The learner logs them per decision, so every run reports how it is being hit, and a run that
+    pays for blocks shows the rate it is paying at."""
+    states = torch.from_numpy(np.stack([s0, s1], axis=1).astype(np.float32))      # [T, 2, 2, C]
+    hp = states[..., 0, CH["hp"]]
+    lost_far, blocks_far = ranged_events(states, torch.zeros(len(s0), dtype=torch.long), cfg)
+    return {"lost": float((hp[:, 0] - hp[:, 1]).clamp(min=0.0).sum()),
+            "ranged_lost": float(lost_far.sum()), "ranged_blocks": float(blocks_far.sum())}
+
+
 def step_reward(s0: np.ndarray, s1: np.ndarray, joint: np.ndarray,
                 cfg: StateRewardConfig) -> tuple[float, dict[str, float]]:
     """Every term of `compute_rewards` but the outcome, for the transition s0 -> s1 under `joint`
@@ -148,8 +161,9 @@ class SegmentBuilder:
         return len(self.obs) >= self.length
 
     def pop(self, obs_last: np.ndarray) -> dict:
-        reward = transition_rewards(np.stack(self.s0), np.stack(self.s1), np.stack(self.joint),
-                                    self.cfg) + np.asarray(self.outcome, np.float32)
+        s0, s1 = np.stack(self.s0), np.stack(self.s1)
+        reward = transition_rewards(s0, s1, np.stack(self.joint), self.cfg) + np.asarray(
+            self.outcome, np.float32)
         seg = {"obs": np.stack(self.obs).astype(np.float32),          # [T, H, dim]
                "act": np.stack(self.act).astype(np.uint8),            # [T, ticks, 10]
                "logp": np.asarray(self.logp, np.float32),             # [T] behaviour log-probs
@@ -157,7 +171,8 @@ class SegmentBuilder:
                "terminal": np.asarray(self.terminal, np.float32),
                "version": np.asarray(self.version, np.int64),
                "obs_last": obs_last.astype(np.float32),               # [H, dim]
-               "rounds": self.rounds}
+               "rounds": self.rounds,
+               "stats": segment_stats(s0, s1, self.cfg)}
         self._clear()
         return seg
 

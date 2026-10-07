@@ -350,3 +350,109 @@ def test_continue_from_starts_a_new_run_with_a_fresh_schedule(tmp_path):
         dual = float(ck2["btn_floor"]["log_alpha"].max())
         assert (dual < -3.0) if extra else (dual > 1.0)
     assert len(src_log) == len((src / "log.jsonl").read_text().splitlines())  # source untouched
+
+
+# ---- a continuation onto the bullet threat inputs (2026-10-07) ----------------------------------
+def _hand_header(slots: int = 8) -> list[str]:
+    """The capture row as the vs-COM DLL writes it now: the policy's 8 projectile slots (what the
+    threat inputs read) and both card hands (what the matchup inputs read)."""
+    from sokubot.data.state import HAND_COLUMNS
+    from test_state_loader import _BASE_COLS, _PROJ_FIELDS, _STATE_COLS
+    proj = [c for p in (1, 2) for c in ([f"p{p}_proj_n", f"p{p}_proj_hb", f"p{p}_proj_raw"]
+                                        + [f"p{p}_pr{k}_{f}" for k in range(slots)
+                                           for f in _PROJ_FIELDS])]
+    return (_BASE_COLS + _STATE_COLS + ["battle_frame"] + proj
+            + [f"p{i}_{c}" for i in (1, 2) for c in HAND_COLUMNS])
+
+
+class HandFakeGame(LoopingFakeGame):
+    """LoopingFakeGame with hands and 8 slots, an opponent bullet on P1 every other decision (the
+    threat inputs read it), and P1's guard turning on the decisions in between (ranged blocks:
+    the opponent stands ~0.6 stage widths away)."""
+
+    header = _hand_header()
+
+    def row(self, hp1: int, hp2: int, x: float) -> str:
+        r = {c: "0" for c in self.header}
+        r.update({k: v for k, v in _row(p1_hp=str(hp1), p2_hp=str(hp2),
+                                          p1_x=f"{x:.3f}").items() if k in r})
+        if round(x) % 2:
+            r.update({"p2_proj_n": "1", "p2_proj_hb": "1", "p2_pr0_x": f"{x + 20:.3f}",
+                      "p2_pr0_y": "60", "p2_pr0_hb": "1"})
+        else:
+            r["p1_guarding"] = "1"
+        return ",".join(r[c] for c in self.header)
+
+
+def test_a_learner_checkpoint_widened_to_threat_inputs_continues_exactly(tmp_path):
+    """widen_policy --learner, then --continue-from: the same actions, KL and values at the start,
+    Adam moments that fit, actors that build the 300-wide observation, a schedule that follows
+    --schedule-budget, and the ranged reward and its counts."""
+    from scripts.train_vscom_ppo import main as learner
+    from scripts.widen_policy import main as widen_main
+    from sokubot.rl import threat
+    from sokubot.rl.extra import DEFAULT, THREAT, extra_dim
+    from sokubot.rl.matchup import N_EXTRA
+    from sokubot.rl.policy_io import load_agent
+    H = 4
+    obs = StateObs(np.zeros(33, np.float32), np.ones(33, np.float32), np.zeros(7, np.float32),
+                   np.ones(7, np.float32), 8, n_extra=N_EXTRA)
+    init = tmp_path / "init.pt"
+    torch.save({"policy": SokuPolicy(obs.dim, H, TICKS).state_dict(), "obs": obs.state_dict(),
+                "history": H, "ticks": TICKS, "slots": 8, "obs_extra": N_EXTRA,
+                "obs_spec": DEFAULT}, init)
+    rates = tmp_path / "rates.json"
+    rates.write_text(json.dumps([0.05] * 10))
+    common = ["--button-rates", str(rates), "--batch", "32", "--segment", "8", "--device", "cpu",
+              "--ckpt-every", "1", "--snapshot-minutes", "0", "--done-linger", "7",
+              "--target-kl", "1000"]
+    src = tmp_path / "src"
+    client = run_actor(src, game=HandFakeGame)[0]
+    assert learner(["--run-dir", str(src), "--init", str(init), *common, "--budget", "64"]) == 0
+    client.stop.wait(60)
+    ck = torch.load(src / "latest.pt", map_location="cpu", weights_only=False)
+
+    wide_path, wide_init = tmp_path / "wide.pt", tmp_path / "init-threat.pt"
+    assert widen_main(["--learner", "--init", str(src / "latest.pt"), "--out", str(wide_path),
+                       "--init-out", str(wide_init), "--spec", THREAT]) == 0
+    wide = torch.load(wide_path, map_location="cpu", weights_only=False)
+    old, new = obs.dim, obs.dim + threat.N_THREAT
+    assert wide["init"] == str(wide_init) and load_agent(wide_init)[1].spec == THREAT
+
+    # The same function, whatever the threat inputs say.
+    torch.manual_seed(1)
+    x = torch.randn(16, H, old)
+    xw = torch.cat([x, torch.rand(16, H, threat.N_THREAT) * 2], -1)
+    side = torch.zeros(16, dtype=torch.long)
+    for key in ("policy", "reference"):
+        a, b = SokuPolicy(old, H, TICKS), SokuPolicy(new, H, TICKS)
+        a.load_state_dict(ck[key]), b.load_state_dict(wide[key])
+        for u, v in zip(a.logits(x, side), b.logits(xw, side)):
+            assert (u - v).abs().max() < 1e-5
+    ca, cb = StateCritic(old, H), StateCritic(new, H)
+    ca.load_state_dict(ck["critic"]), cb.load_state_dict(wide["critic"])
+    assert torch.allclose(ca.value(x), cb.value(xw), atol=1e-5)
+
+    new_cols = lambda sd: sd["trunk.0.weight"].view(-1, H, new)[:, :, old:]
+    assert new_cols(wide["policy"]).abs().sum() == 0
+
+    run = tmp_path / "threat"
+    client = run_actor(run, game=HandFakeGame)[0]
+    assert learner(["--run-dir", str(run), *common, "--budget", "160", "--schedule-budget", "224",
+                    "--continue-from", str(wide_path), "--ranged-taken", "-0.5",
+                    "--ranged-block", "0.01"]) == 0
+    client.stop.wait(60)
+    paid = client.meta["reward"]                                 # what the actors scored with
+    assert (paid.ranged_taken, paid.ranged_block) == (-0.5, 0.01)
+    assert client.obs.spec == THREAT
+    ck2 = torch.load(run / "latest.pt", map_location="cpu", weights_only=False)
+    assert ck2["decisions"] >= 160 and ck2["init"] == str(wide_init)
+    assert ck2["sched"]["T_max"] == (224 - 64) // 32 * 4 * 4     # the longer run's lr curve
+    assert new_cols(ck2["policy"]).abs().sum() > 0               # the threat inputs reached it
+    assert all(torch.equal(v, wide["reference"][k]) for k, v in ck2["reference"].items())
+    snap = load_agent(sorted(run.glob("policy_v*.pt"))[-1])
+    assert snap[1].spec == THREAT and snap[1].n_extra == extra_dim(THREAT)
+    log = [json.loads(l) for l in (run / "log.jsonl").read_text().splitlines()]
+    assert all(l["ranged_lost_per_dec"] > 0 and l["ranged_blocks_per_dec"] > 0 for l in log)
+    cfg = json.loads((run / "config.json").read_text())["args"]
+    assert cfg["ranged_taken"] == -0.5 and cfg["ranged_block"] == 0.01
