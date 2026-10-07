@@ -82,3 +82,4 @@ def test_segment_stats_count_the_events_whatever_the_weights():
     st = segment_stats(steps[:, 0].numpy(), steps[:, 1].numpy(), StateRewardConfig())
     assert st["lost"] == pytest.approx(0.2)                 # 0.1 at range + 0.1 up close
     assert st["ranged_lost"] == pytest.approx(0.1) and st["ranged_blocks"] == 1.0
+    assert st["far_steps"] == 2.0                            # the hit at range and the block

@@ -98,14 +98,16 @@ def transition_rewards(s0: np.ndarray, s1: np.ndarray, joint: np.ndarray,
 
 def segment_stats(s0: np.ndarray, s1: np.ndarray, cfg: StateRewardConfig) -> dict[str, float]:
     """Totals over T transitions (s0, s1 [T, 2, C], P1 the agent), whatever the reward weights:
-    HP lost (bars), HP lost and guard onsets with the opponent far (`state_reward.ranged_events`).
-    The learner logs them per decision, so every run reports how it is being hit, and a run that
-    pays for blocks shows the rate it is paying at."""
+    HP lost (bars), HP lost and guard onsets with the opponent far, and the far steps themselves
+    (`state_reward.ranged_events`). The learner logs them per decision, so every run reports how it
+    is being hit, and a run that pays for blocks shows the rate it is paying at; divide by
+    `far_steps` for the rates per decision spent at range."""
     states = torch.from_numpy(np.stack([s0, s1], axis=1).astype(np.float32))      # [T, 2, 2, C]
     hp = states[..., 0, CH["hp"]]
-    lost_far, blocks_far = ranged_events(states, torch.zeros(len(s0), dtype=torch.long), cfg)
+    lost_far, blocks_far, far = ranged_events(states, torch.zeros(len(s0), dtype=torch.long), cfg)
     return {"lost": float((hp[:, 0] - hp[:, 1]).clamp(min=0.0).sum()),
-            "ranged_lost": float(lost_far.sum()), "ranged_blocks": float(blocks_far.sum())}
+            "ranged_lost": float(lost_far.sum()), "ranged_blocks": float(blocks_far.sum()),
+            "far_steps": float(far.sum())}
 
 
 def step_reward(s0: np.ndarray, s1: np.ndarray, joint: np.ndarray,

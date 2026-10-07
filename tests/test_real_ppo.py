@@ -454,5 +454,6 @@ def test_a_learner_checkpoint_widened_to_threat_inputs_continues_exactly(tmp_pat
     assert snap[1].spec == THREAT and snap[1].n_extra == extra_dim(THREAT)
     log = [json.loads(l) for l in (run / "log.jsonl").read_text().splitlines()]
     assert all(l["ranged_lost_per_dec"] > 0 and l["ranged_blocks_per_dec"] > 0 for l in log)
+    assert all(l["far_steps_per_dec"] == pytest.approx(1.0) for l in log)   # P2 stands at 800
     cfg = json.loads((run / "config.json").read_text())["args"]
     assert cfg["ranged_taken"] == -0.5 and cfg["ranged_block"] == 0.01

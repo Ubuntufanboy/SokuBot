@@ -39,7 +39,8 @@ def tally(S: np.ndarray, me: int, round_id: np.ndarray, out: dict) -> None:
     """S [T, 2, C] raw at one row per decision step -> accumulates into `out`."""
     states = torch.from_numpy(np.array(S, np.float32))[None]
     side = torch.tensor([me])
-    lost_far, onsets = (x[0].numpy() for x in ranged_events(states, side, StateRewardConfig()))
+    lost_far, onsets, far = (x[0].numpy() for x in ranged_events(states, side,
+                                                                  StateRewardConfig()))
     same = round_id[1:] == round_id[:-1]
     hp = S[:, me, CH["hp"]]
     them = S[:, 1 - me, CH["hp"]]
@@ -48,6 +49,7 @@ def tally(S: np.ndarray, me: int, round_id: np.ndarray, out: dict) -> None:
     out["dealt"] += float((np.clip(them[:-1] - them[1:], 0, None) * same).sum())
     out["ranged_lost"] += float((lost_far * same).sum())
     out["ranged_onsets"] += float((onsets * same).sum())
+    out["far_steps"] += float((far * same).sum())
     hits = lost_far[same & (lost_far > 0)]
     out["ranged_hit_steps"] += float(len(hits))
     out.setdefault("hit_sizes", []).extend(hits.tolist())
@@ -61,7 +63,9 @@ def summary(t: dict) -> dict:
             "ranged_share_of_lost": t["ranged_lost"] / max(t["lost"], 1e-9),
             "ranged_hit_rate": t["ranged_hit_steps"] / n,
             "median_ranged_hit": float(np.median(sizes)) if sizes else None,
-            "ranged_onsets_per_dec": t["ranged_onsets"] / n}
+            "ranged_onsets_per_dec": t["ranged_onsets"] / n, "far_frac": t["far_steps"] / n,
+            "ranged_lost_per_far": t["ranged_lost"] / max(t["far_steps"], 1.0),
+            "onsets_per_far": t["ranged_onsets"] / max(t["far_steps"], 1.0)}
 
 
 def main(argv=None) -> int:
@@ -97,7 +101,8 @@ def main(argv=None) -> int:
 
     res: dict = {}
     cols = ("decisions", "lost_per_dec", "dealt_per_dec", "ranged_share_of_lost",
-            "ranged_hit_rate", "median_ranged_hit", "ranged_onsets_per_dec")
+            "ranged_hit_rate", "median_ranged_hit", "ranged_onsets_per_dec", "far_frac",
+            "ranged_lost_per_far", "onsets_per_far")
     print(f"{'who':28s} {'opponent':10s} " + " ".join(f"{c[:14]:>14s}" for c in cols))
     for who in sorted(tabs):
         pooled: dict = defaultdict(float)

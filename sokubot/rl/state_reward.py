@@ -283,10 +283,12 @@ def _my_buttons(actions: torch.Tensor, side: torch.Tensor) -> torch.Tensor:
 
 
 def ranged_events(states: torch.Tensor, side: torch.Tensor,
-                  cfg: StateRewardConfig) -> tuple[torch.Tensor, torch.Tensor]:
-    """[B, T+1, 2, C] -> (my HP lost, my guard onsets), each [B, T], counted only in steps with
-    the opponent `cfg.ranged_far` stage widths away or more at both ends: what the `ranged_taken`
-    and `ranged_block` weights pay on, and what the vs-COM learner logs whatever they are."""
+                  cfg: StateRewardConfig) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """[B, T+1, 2, C] -> (my HP lost, my guard onsets, far), each [B, T]: `far` marks the steps
+    with the opponent `cfg.ranged_far` stage widths away or more at both ends, and the first two
+    count only in them. What the `ranged_taken` and `ranged_block` weights pay on, and what the
+    vs-COM learner logs whatever they are -- `far` too, because a policy can lose less HP at range
+    by spending less time there, and only the per-far-step rates tell that from blocking."""
     mine_hp, _ = _mine_theirs(states, side, CH["hp"])
     mine_dx, _ = _mine_theirs(states, side, CH["dx"])
     mine_dy, _ = _mine_theirs(states, side, CH["dy"])
@@ -297,7 +299,7 @@ def ranged_events(states: torch.Tensor, side: torch.Tensor,
     # the last live step, and would charge every ranged hit at the wrong time.
     lost = (mine_hp[:, 1:] - mine_hp[:, :-1]).clamp(max=0.0).abs()
     onset = ((mine_gd[:, 1:] > 0.5) & (mine_gd[:, :-1] <= 0.5)).float()
-    return lost * far, onset * far
+    return lost * far, onset * far, far
 
 
 def compute_rewards(
@@ -408,7 +410,7 @@ def compute_rewards(
 
     # ---- ranged: the opponent far at both ends of the step ----
     if cfg.ranged_taken != 0.0 or cfg.ranged_block != 0.0:
-        lost_far, blocks_far = ranged_events(states, side, cfg)
+        lost_far, blocks_far, _ = ranged_events(states, side, cfg)
         r_ranged = cfg.ranged_taken * lost_far
         r_rblock = cfg.ranged_block * blocks_far
     else:
