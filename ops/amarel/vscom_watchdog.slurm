@@ -70,8 +70,13 @@ while true; do
             EVALJOB[$r]=$j; STATUS[$r]=evaluating
             log "DONE $r ($(cat "$dir/DONE")) -> eval grid $j on $(basename "$snap")"
             # Yuyuko at Easy/Normal/Hard, 20 matches (Lunatic is in the grid), for the final policy
-            # and, if the run saved one, the equal-budget snapshot (--snapshot-at 20e6).
-            for pair in "$r:$snap" "$r-at20M:$dir/policy_at_20M.pt"; do
+            # and every equal-budget snapshot the run saved (--snapshot-at: policy_at_<N>M.pt).
+            pairs=("$r:$snap")
+            for p in "$dir"/policy_at_*M.pt; do
+                [ -f "$p" ] || continue
+                b=$(basename "$p" .pt); pairs+=("$r-at${b#policy_at_}:$p")
+            done
+            for pair in "${pairs[@]}"; do
                 name=${pair%%:*}; pol=${pair#*:}
                 [ -f "$pol" ] || continue
                 yp=$EVAL_YUY/plan-$name.txt; : > "$yp"

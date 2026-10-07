@@ -194,6 +194,14 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--run-dir", type=Path, required=True)
     ap.add_argument("--init", type=Path, help="policy.pt-format start (needed on a fresh run)")
+    ap.add_argument("--continue-from", type=Path, default=None,
+                    help="another run's latest.pt: a NEW run that carries on from its policy, "
+                         "critic, optimisers, duals, BC reference and decision count, with a FRESH "
+                         "learning-rate schedule (from --lr, over the rest of --budget) and no round "
+                         "history, so its stats reflect its own opponent mix")
+    ap.add_argument("--fresh-button-dual", action="store_true",
+                    help="with --continue-from: start the button-rate multipliers from their floor "
+                         "instead of the source run's (for a run that loosens --button-tolerance)")
     ap.add_argument("--button-rates", type=Path, help="JSON list of the corpus's 10 press rates")
     ap.add_argument("--budget", type=float, default=82e6, help="decisions to train on")
     ap.add_argument("--batch", type=int, default=16384, help="decisions per update")
@@ -254,7 +262,11 @@ def main(argv: list[str] | None = None) -> int:
 
     # ---- model, from the checkpoint if there is one ------------------------------------------
     latest = a.run_dir / "latest.pt"
-    ck = torch.load(latest, map_location="cpu", weights_only=False) if latest.exists() else None
+    src = latest if latest.exists() else a.continue_from
+    ck = torch.load(src, map_location="cpu", weights_only=False) if src else None
+    # A continuation is the first start of a new run from another run's checkpoint; once this run
+    # has saved its own latest.pt, a requeue resumes that one like any other run.
+    continuing = ck is not None and src != latest
     init_path = Path(ck["init"]) if ck else a.init
     if init_path is None:
         ap.error("--init is needed on a fresh run")
@@ -275,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
     critic.to(dev)
     opt = torch.optim.AdamW(policy.parameters(), lr=cfg.lr)
     critic_opt = torch.optim.AdamW(critic.parameters(), lr=cfg.critic_lr)
-    total_updates = max(1, int(a.budget // a.batch))
+    total_updates = max(1, int((a.budget - (ck["decisions"] if continuing else 0)) // a.batch))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(
         opt, T_max=total_updates * cfg.epochs * cfg.minibatches, eta_min=cfg.lr * 0.05)
     ent_floor = EntropyFloor(cfg, dev) if cfg.entropy_floor_frac > 0 else None
@@ -294,20 +306,29 @@ def main(argv: list[str] | None = None) -> int:
         critic.load_state_dict(ck["critic"])
         opt.load_state_dict(ck["opt"])
         critic_opt.load_state_dict(ck["critic_opt"])
-        sched.load_state_dict(ck["sched"])
+        if continuing:
+            # The loaded param groups carry the source run's DECAYED lr, and CosineAnnealingLR
+            # steps recursively from the group's current lr: without this the new schedule would
+            # start where the old one ended (5% of --lr).
+            for g in opt.param_groups:
+                g["lr"] = g["initial_lr"] = cfg.lr
+        else:
+            sched.load_state_dict(ck["sched"])
         if ent_floor is not None and ck.get("ent_floor"):
             ent_floor.log_alpha.data.copy_(ck["ent_floor"]["log_alpha"])
             ent_floor.opt.load_state_dict(ck["ent_floor"]["opt"])
             ent_floor.floor = ck["ent_floor"]["floor"]
-        if btn_floor is not None and ck.get("btn_floor"):
+        if btn_floor is not None and ck.get("btn_floor") and not (continuing
+                                                                  and a.fresh_button_dual):
             btn_floor.log_alpha.data.copy_(ck["btn_floor"]["log_alpha"])
             btn_floor.opt.load_state_dict(ck["btn_floor"]["opt"])
         rng.bit_generator.state = ck["rng"]["numpy"]
         version, decisions, dropped = ck["version"], ck["decisions"], ck["dropped"]
-        all_rounds = ck["rounds"]
+        all_rounds = [] if continuing else ck["rounds"]
         if cur is not None and ck.get("curriculum"):
             cur = Curriculum(**{**ck["curriculum"], "levels": tuple(ck["curriculum"]["levels"])})
-        print(f"resumed from {latest} at version {version}, {decisions:,} decisions", flush=True)
+        print(f"{'continuing from' if continuing else 'resumed from'} {src} at version {version}, "
+              f"{decisions:,} decisions", flush=True)
     if (a.run_dir / "DONE").exists():
         print("DONE exists: this run is finished", flush=True)
         return 0
@@ -435,6 +456,7 @@ def main(argv: list[str] | None = None) -> int:
                "update_s": now - t0, "dropped_segments": dropped,
                "lag_mean": float(np.mean(lag)), "lag_max": int(max(lag)),
                "actors": len(hub.actors), "reward_mean": float(batch["ret"].mean()),
+               "lr": opt.param_groups[0]["lr"],
                "recent": recent, "elapsed_h": (now - t_start) / 3600, **cur_rec,
                **{k: v for k, v in stats.items() if isinstance(v, (int, float))}}
         last_t, last_dec = now, decisions

@@ -6,6 +6,7 @@ the DLL's protocol over sockets, so everything but the game itself is exercised.
 from __future__ import annotations
 
 import json
+import math
 import socket
 import threading
 import time
@@ -310,3 +311,42 @@ def test_an_actor_that_starts_after_the_run_is_done_exits(tmp_path):
     client.start()
     assert client.stop.wait(5)
     assert time.time() - t0 < 5 and not client.ready.is_set()
+
+
+def test_continue_from_starts_a_new_run_with_a_fresh_schedule(tmp_path):
+    """--continue-from: a new run dir that carries on from another run's checkpoint (policy, BC
+    reference, decision count, duals) but with a fresh lr schedule and its own round history."""
+    from scripts.train_vscom_ppo import main as learner
+    init, rates = make_init(tmp_path)
+    common = ["--init", str(init), "--button-rates", str(rates), "--batch", "32", "--segment", "8",
+              "--device", "cpu", "--ckpt-every", "1", "--snapshot-minutes", "0",
+              "--done-linger", "7", "--target-kl", "1000"]     # every epoch runs: exact schedules
+    src = tmp_path / "src"
+    client = run_actor(src)[0]
+    assert learner(["--run-dir", str(src), *common, "--budget", "64"]) == 0
+    client.stop.wait(60)
+    ck = torch.load(src / "latest.pt", map_location="cpu", weights_only=False)
+    src_log = [json.loads(l) for l in (src / "log.jsonl").read_text().splitlines()]
+    assert src_log[-1]["lr"] < 1e-5                          # the source's schedule ran out
+    ck["btn_floor"]["log_alpha"].fill_(1.5)                  # a dual that had wound up, as s0's did
+    torch.save(ck, src / "latest.pt")
+
+    for name, extra in (("new", []), ("loose", ["--button-tolerance", "4", "--fresh-button-dual"])):
+        new = tmp_path / name
+        client = run_actor(new)[0]
+        assert learner(["--run-dir", str(new), *common, "--budget", "160",
+                        "--continue-from", str(src / "latest.pt"), *extra]) == 0
+        client.stop.wait(60)
+        ck2 = torch.load(new / "latest.pt", map_location="cpu", weights_only=False)
+        assert ck2["version"] > ck["version"] and ck2["decisions"] >= 160
+        assert ck2["rounds"] and all(r["version"] >= ck["version"] for r in ck2["rounds"])
+        assert all(torch.equal(v, ck["reference"][k]) for k, v in ck2["reference"].items())
+        assert ck2["sched"]["T_max"] == (160 - 64) // 32 * 4 * 4     # over the rest of the budget
+        log = [json.loads(l) for l in (new / "log.jsonl").read_text().splitlines()]
+        # One update into a fresh 48-step cosine from 1e-4: 7.6e-5. Stepping on from the source's
+        # decayed lr instead would stay below 1e-5.
+        assert log[0]["version"] == ck["version"] + 1 and log[0]["lr"] > 7e-5
+        assert json.loads((new / "config.json").read_text())["init"] == ck["init"]
+        dual = float(ck2["btn_floor"]["log_alpha"].max())
+        assert (dual < -3.0) if extra else (dual > 1.0)
+    assert len(src_log) == len((src / "log.jsonl").read_text().splitlines())  # source untouched

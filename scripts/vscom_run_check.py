@@ -43,8 +43,18 @@ if len(rounds) < 60:
     print(f"WAIT {len(rounds)} rounds for the mix check")
     sys.exit()
 yuy = sum(r["opponent"] == 7 for r in rounds) / len(rounds)
-if not 0.25 <= yuy <= 0.60:
-    print(f"FAIL Yuyuko share {yuy:.2f} of {len(rounds)} rounds (weights not applied?)")
+# The share the run asked for (its --p2-char-weights), not a fixed band: the reweighted
+# continuations of 2026-10-06 give Yuyuko 12%, the gym runs 41.5%, uniform 5%.
+try:
+    w = [float(x) for x in json.loads((run / "config.json").read_text())["args"]
+         .get("p2_char_weights", "").split(",") if x.strip()]
+except (OSError, ValueError, KeyError, AttributeError):
+    w = []
+want = w[7] / sum(w) if len(w) == 20 and sum(w) > 0 else 0.05
+tol = 4 * math.sqrt(want * (1 - want) / len(rounds)) + 0.02
+if abs(yuy - want) > tol:
+    print(f"FAIL Yuyuko share {yuy:.2f} of {len(rounds)} rounds, configured {want:.2f} "
+          f"(weights not applied?)")
     sys.exit()
 last = recs[-1]
 print(f"OK v{last['version']} {last['decisions']:,} decisions, {last['decisions_per_s']:.0f}/s, "
