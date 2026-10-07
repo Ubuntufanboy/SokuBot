@@ -144,6 +144,21 @@ def main(argv=None) -> int:
                 P_no_in = P.clone()
                 P_no_in.scatter_(2, opp, 0.0)
                 variants["no_incoming"] = (S, P_no_in)
+                # The opponent's state also carries its object COUNTS (proj_n, proj_hb): blank those
+                # too, or the policy still knows bullets exist without seeing where.
+                S_nc = S.clone()
+                for ch in ("proj_n", "proj_hb"):
+                    S_nc[torch.arange(B), :, 1 - side, CH[ch]] = 0.0
+                variants["no_incoming_all"] = (S_nc, P_no_in)
+                # Same bullets, same count, but far away (0.9 stage widths, keeping the side they
+                # are on): does the policy care WHERE they are?
+                P_far = P.clone()
+                po = P_far[torch.arange(B), :, 1 - side]                 # [B, H, K, F]
+                live = po[..., PF["present"]] > 0
+                po[..., PF["dx"]] = torch.where(live, torch.sign(po[..., PF["dx"]]).clamp(min=0) * 2 - 1,
+                                                po[..., PF["dx"]]) * torch.where(live, 0.9, 1.0)
+                P_far[torch.arange(B), :, 1 - side] = po
+                variants["far_incoming"] = (S, P_far)
                 P_no_own = P.clone()
                 P_no_own.scatter_(2, me, 0.0)
                 variants["no_own"] = (S, P_no_own)
@@ -162,11 +177,11 @@ def main(argv=None) -> int:
                                "back": vb, "dash": vd}
         out["policies"][name] = res
         t = res["threat"]
-        print(f"{name:10s} threat P(back) {t['back']:.3f} P(D) {t['dash']:.3f} | calm P(back) "
-              f"{res['calm']['back']:.3f} P(D) {res['calm']['dash']:.3f} | KL no_incoming "
-              f"{res['no_incoming']['kl_mean']:.3f} (back -> {res['no_incoming']['back']:.3f}) | "
-              f"no_own {res['no_own']['kl_mean']:.3f} | swap_opp_state "
-              f"{res['swap_opp_state']['kl_mean']:.3f}", flush=True)
+        print(f"{name:10s} threat back {t['back']:.3f} D {t['dash']:.3f} | calm back "
+              f"{res['calm']['back']:.3f} D {res['calm']['dash']:.3f} | " + " | ".join(
+                  f"{v} KL {res[v]['kl_mean']:.3f} back {res[v]['back']:.3f}"
+                  for v in ("no_incoming", "no_incoming_all", "far_incoming", "no_own",
+                            "swap_opp_state")), flush=True)
     if a.out:
         a.out.write_text(json.dumps(out, indent=1))
     return 0
