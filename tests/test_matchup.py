@@ -11,6 +11,7 @@ from sokubot.data.state import HAND, HAND_COLUMNS, MAX_HAND, RowParser
 from sokubot.env.vscom import Tick
 from sokubot.rl.matchup import (CARD_BINS, GAUGE_FULL, N_CHARS, N_EXTRA, PLAYER_DIM, card_bin,
                                 matchup_features)
+from sokubot.rl.extra import DEFAULT
 from sokubot.rl.real_ppo import Window
 from sokubot.rl.state_arena import StateObs
 from test_real_ppo import TICKS, LoopingFakeGame, make_init, row, run_actor
@@ -93,14 +94,14 @@ def tick(hand, chars=(16, 7), x=100.0) -> Tick:
 
 
 def test_a_window_pads_hands_like_states_and_refuses_a_game_without_them():
-    w = Window(4, SLOTS, extra=True)
+    w = Window(4, SLOTS, spec=DEFAULT)
     w.push(tick(raw(hand_row(count=1), hand_row())))
     w.push(tick(raw(hand_row(count=2), hand_row())))
     f = w.features()
     assert f.shape == (4, N_EXTRA)
     assert list(f[:, 1]) == pytest.approx([0.2, 0.2, 0.2, 0.4])  # count/5, oldest repeated
     with pytest.raises(ValueError):
-        Window(4, SLOTS, extra=True).push(tick(None))
+        Window(4, SLOTS, spec=DEFAULT).push(tick(None))
     Window(4, SLOTS).push(tick(None))                          # a policy without the block
 
 
@@ -111,7 +112,7 @@ def test_widening_leaves_the_policy_exactly_as_it_was():
     obs = StateObs(np.zeros(33, np.float32), np.ones(33, np.float32),
                    np.zeros(7, np.float32), np.ones(7, np.float32), SLOTS)
     pol = SokuPolicy(obs.dim, 4, TICKS).eval()
-    wide, wobs = widen(pol, obs, N_EXTRA)
+    wide, wobs = widen(pol, obs, DEFAULT)
     assert wobs.dim == obs.dim + N_EXTRA
     s = torch.randn(6, 4, 2, 33)
     p = torch.randn(6, 4, 2, SLOTS, 7)

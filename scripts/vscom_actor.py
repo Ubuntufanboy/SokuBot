@@ -79,7 +79,8 @@ class LearnerClient(threading.Thread):
                     self.meta = w["meta"]
                     obs = StateObs(np.zeros(33, np.float32), np.ones(33, np.float32),
                                    np.zeros(7, np.float32), np.ones(7, np.float32),
-                                   self.meta["slots"], n_extra=self.meta.get("obs_extra", 0))
+                                   self.meta["slots"], n_extra=self.meta.get("obs_extra", 0),
+                                   spec=self.meta.get("obs_spec"))
                     obs.load_state_dict(self.meta["obs"])
                     self.obs = obs.eval()
                 wt = recv_msg(s)
@@ -213,7 +214,7 @@ def play_game(k: int, client: LearnerClient, make_game, seed: int, stats: dict,
             game = make_game(k, level)
             env = VsComEnv(game.start(), timeout=120.0)
             builder = SegmentBuilder(meta["segment"], cfg)
-            win = Window(meta["history"], meta["slots"], extra=client.obs.n_extra > 0)
+            win = Window(meta["history"], meta["slots"], spec=client.obs.spec)
             failures = 0
             while not client.stop.is_set():
                 win.reset()

@@ -33,7 +33,7 @@ import struct
 import numpy as np
 import torch
 
-from sokubot.rl.matchup import matchup_features
+from sokubot.rl.extra import extra_window
 from sokubot.env.vscom import Tick, words_to_buttons
 from sokubot.rl.state_reward import StateRewardConfig, compute_rewards
 
@@ -166,12 +166,12 @@ class Window:
     """The policy's observation history for one round: the last H (state, proj) pairs, padded at a
     round's start by repeating the oldest -- exactly `env.vscom.PolicyAgent`'s rule.
 
-    With `extra=True` it also keeps the card hands and the match's characters, for a policy whose
-    observation carries `rl/matchup.py`'s block (`features()`), padded the same way.
+    With a `spec` it also keeps the card hands and the match's characters, for a policy whose
+    observation carries an extra block (`rl/extra.py`; `features()`), padded the same way.
     """
 
-    def __init__(self, history: int, slots: int, extra: bool = False):
-        self.H, self.slots, self.extra = history, slots, extra
+    def __init__(self, history: int, slots: int, spec: str | None = None):
+        self.H, self.slots, self.spec = history, slots, spec
         self.s: list[np.ndarray] = []
         self.p: list[np.ndarray] = []
         self.h: list[np.ndarray] = []
@@ -184,7 +184,7 @@ class Window:
         self.s.append(t.state)
         self.p.append(t.proj[:, :self.slots])
         self.s, self.p = self.s[-self.H:], self.p[-self.H:]
-        if self.extra:
+        if self.spec:
             if t.hand is None:
                 raise ValueError("this policy reads the card hand, and the game sends none "
                                  "(a DLL older than the hand columns?)")
@@ -194,9 +194,10 @@ class Window:
         return (np.stack([self.s[0]] * pad + self.s), np.stack([self.p[0]] * pad + self.p))
 
     def features(self, side: int = 0) -> np.ndarray:
-        """-> [H, matchup.N_EXTRA] for the window `push` last returned."""
+        """-> [H, extra_dim(spec)] for the window `push` last returned."""
         pad = self.H - len(self.h)
-        return matchup_features(np.stack([self.h[0]] * pad + self.h), self.chars, side)
+        return extra_window(self.spec, np.stack([self.h[0]] * pad + self.h), self.chars, side,
+                            np.stack([self.s[0]] * pad + self.s), np.stack([self.p[0]] * pad + self.p))
 
 
 @dataclasses.dataclass

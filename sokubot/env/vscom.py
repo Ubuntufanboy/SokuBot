@@ -286,12 +286,13 @@ class PolicyAgent:
         x = None
         if self.obs.n_extra:
             # The same block, padding and refusal as the training actors' `real_ppo.Window`.
-            from sokubot.rl.matchup import matchup_features
+            from sokubot.rl.extra import extra_window
             if t.hand is None:
                 raise ValueError("this policy reads the card hand, and the game sends none")
             self._h.append(t.hand)
             h = np.stack([self._h[0]] * (self.H - len(self._h)) + list(self._h))
-            x = torch.from_numpy(matchup_features(h, t.chars, self.side))[None].to(self.device)
+            x = torch.from_numpy(extra_window(self.obs.spec, h, t.chars, self.side, s, p))[None]
+            x = x.to(self.device)
         o = self.obs(torch.from_numpy(s)[None].to(self.device),
                      torch.from_numpy(p)[None].to(self.device), sd, x)
         act = self.pol(o, sd, sample=self.sample).actions[0].cpu().numpy()   # [ticks, 10]

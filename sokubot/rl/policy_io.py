@@ -27,7 +27,7 @@ def load_agent(path: Path, device="cpu"):
     H, ticks, slots = int(ck["history"]), int(ck["ticks"]), int(ck["slots"])
     obs = StateObs(np.zeros(33, np.float32), np.ones(33, np.float32),
                    np.zeros(7, np.float32), np.ones(7, np.float32), slots,
-                   n_extra=int(ck.get("obs_extra", 0)))
+                   n_extra=int(ck.get("obs_extra", 0)), spec=ck.get("obs_spec"))
     obs.load_state_dict(ck["obs"])
     pol = SokuPolicy(obs.dim, H, ticks)
     pol.load_state_dict(ck["policy"])

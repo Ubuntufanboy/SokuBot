@@ -56,6 +56,7 @@ import torch.nn as nn
 from ..data.state import PROJ_FEATURES, STATE_CHANNELS
 from ..model.state_dynamics import feed_proj, hold_dead
 from ..model.state_head import BINARY
+from .extra import resolve
 from .policy import SokuPolicy, jitter_actions, to_joint
 from .state_reward import StateRewardConfig, compute_rewards, terminal_mask
 
@@ -118,7 +119,7 @@ class StateObs(nn.Module):
     """
 
     def __init__(self, s_mu, s_sd, p_mu, p_sd, slots: int, clip: float = 8.0,
-                 n_extra: int = 0):
+                 n_extra: int = 0, spec: str | None = None):
         super().__init__()
         self.slots = int(slots)
         self.clip = float(clip)
@@ -126,6 +127,8 @@ class StateObs(nn.Module):
         # matchup and card-hand features, `rl/matchup.py`. 0 for every simulator policy. Not a
         # buffer -- a checkpoint carries it as "obs_extra" beside the state dict.
         self.n_extra = int(n_extra)
+        # What that block holds, `rl/extra.py` (the checkpoint's "obs_spec"); None without one.
+        self.spec = resolve(spec, self.n_extra)
         self.register_buffer("s_mu", torch.as_tensor(s_mu, dtype=torch.float32))
         self.register_buffer("s_sd", torch.as_tensor(s_sd, dtype=torch.float32))
         self.register_buffer("p_mu", torch.as_tensor(p_mu, dtype=torch.float32))

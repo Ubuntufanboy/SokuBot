@@ -339,7 +339,7 @@ def main(argv: list[str] | None = None) -> int:
             "probe_level": cur.levels[-1] if cur else None,
             "levels": list(cur.levels) if cur else None, "stage": cur.stage if cur else 0,
             "prev_level_frac": a.prev_level_frac if cur else 0.0,
-            "p2_char_weights": a.p2_char_weights, "obs_extra": obs.n_extra,
+            "p2_char_weights": a.p2_char_weights, "obs_extra": obs.n_extra, "obs_spec": obs.spec,
             "p1_deck_cards": CIRNO_DECK if a.p1_deck_cards is None else a.p1_deck_cards}
     hub = Hub(meta)
     hub.publish(version, policy)
@@ -374,7 +374,7 @@ def main(argv: list[str] | None = None) -> int:
     def snapshot(name: str | None = None) -> None:
         atomic_save({"policy": {k: v.cpu() for k, v in policy.state_dict().items()},
                      "obs": obs.state_dict(), "history": H, "ticks": ticks, "slots": slots,
-                     "obs_extra": obs.n_extra, "obs_spec": init_meta.get("obs_spec"),
+                     "obs_extra": obs.n_extra, "obs_spec": obs.spec,
                      "version": version, "decisions": decisions, "init": str(init_path)},
                     a.run_dir / (name or f"policy_v{version:06d}.pt"))
 

@@ -32,7 +32,7 @@ import torch
 from torch.distributions import kl_divergence
 
 from sokubot.data.state import CH, PROJ_FEATURES
-from sokubot.rl.matchup import matchup_features_torch
+from sokubot.rl.extra import extra_torch
 from sokubot.rl.policy import IDX_LEFT, IDX_RIGHT
 from sokubot.rl.policy_io import load_agent
 
@@ -74,9 +74,14 @@ def gather(bank, idx, H):
 
 
 def obs_of(obs, S, P, Hh, side, chars):
+    """The policy's observation of windows S [B,H,2,C], P [B,H,2,K,F]. The extra block is built from
+    THESE arrays, so an ablation that moves or removes bullets reaches the threat inputs too."""
     B, Hn = S.shape[:2]
-    extra = matchup_features_torch(Hh.view(B * Hn, 2, -1), chars.repeat_interleave(Hn, 0),
-                                   side.repeat_interleave(Hn, 0)).view(B, Hn, -1)
+    extra = None
+    if obs.n_extra:
+        extra = extra_torch(obs.spec, Hh.view(B * Hn, 2, -1), chars.repeat_interleave(Hn, 0),
+                            side.repeat_interleave(Hn, 0), S.reshape(B * Hn, *S.shape[2:]),
+                            P.reshape(B * Hn, *P.shape[2:])).view(B, Hn, -1)
     return obs(S, P, side, extra)
 
 

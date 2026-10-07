@@ -5,14 +5,16 @@
 
 Takes a recorded vs-COM capture (the bot on P1, the Lunatic COM on P2), rebuilds the policy's
 observation exactly as the live actor does (RowParser rows, decisions every 5 ticks from each round's
-start, 8-decision windows padded at the round start, matchup + hand block, the first 8 of 24
-projectile slots), and bins the decisions by the distance from the bot to the nearest live COM
+start, 8-decision windows padded at the round start, the policy's extra block (rl/extra.py), the
+first 8 of 24 projectile slots), and bins the decisions by the distance from the bot to the nearest live COM
 bullet. Per bin: each policy's P(back) (holding away from the COM) and P(D), and what the bot that
 played the capture actually did on the next 5 ticks -- for the capture's own policy those two must
 agree, which checks that this rebuild is the live observation.
 
 Also, per bin, the ablations of scripts/proj_sensitivity: KL when the COM's bullets are blanked,
-and when they are moved across the screen (dx and dy).
+and when they are moved across the screen (dx and dy). The extra block is rebuilt from the changed
+bullets for every ablation: a threat-input policy (rl/threat.py) reads bullet arrival times there,
+and a block built from the originals would still report the bullet that was moved.
 
 Asked 2026-10-07: in human replays the policy's blocking follows bullet distance like a human's,
 yet in the COM's storms the bot "doesn't react to projectiles at all".
@@ -28,7 +30,7 @@ import torch
 from torch.distributions import kl_divergence
 
 from sokubot.data.state import CH, PROJ_FEATURES, RowParser
-from sokubot.rl.matchup import matchup_features
+from sokubot.rl.extra import extra_torch
 from sokubot.rl.policy_io import load_agent
 
 PF = {f: i for i, f in enumerate(PROJ_FEATURES)}
@@ -65,8 +67,7 @@ def load(capture: Path, opp: int):
             dec.append(r)
     dec, win = np.array(dec), np.array(win)
     chunk = np.stack([btn[dec + 1 + k] for k in range(TICKS)], 1)          # [D, 5, 10]
-    extra = np.stack([matchup_features(Hh[w], (16, opp), 0) for w in win])
-    return S, P, dec, win, chunk, extra
+    return S, P, Hh, dec, win, chunk
 
 
 def main(argv=None) -> int:
@@ -77,12 +78,22 @@ def main(argv=None) -> int:
     ap.add_argument("--out", type=Path, default=None)
     a = ap.parse_args(argv)
     torch.set_num_threads(4)
-    S, P, dec, win, chunk, extra = load(a.capture, a.opp)
+    S, P, Hh, dec, win, chunk = load(a.capture, a.opp)
     D = len(dec)
     Sw = torch.from_numpy(S[win]).float()                                  # [D, H, 2, C]
     Pw = torch.from_numpy(P[win]).float()                                  # [D, H, 2, K, F]
-    X = torch.from_numpy(extra).float()
+    Hw = torch.from_numpy(Hh[win]).float().reshape(D * H, 2, -1)
     side = torch.zeros(D, dtype=torch.long)
+    chars = torch.tensor([[16, a.opp]] * (D * H))
+
+    def observe(obs, pv: torch.Tensor) -> torch.Tensor:
+        """The observation for bullets `pv`, its extra block built from those same bullets."""
+        x = None
+        if obs.n_extra:
+            x = extra_torch(obs.spec, Hw, chars, torch.zeros(D * H, dtype=torch.long),
+                            Sw.reshape(D * H, *Sw.shape[2:]),
+                            pv.reshape(D * H, *pv.shape[2:])).view(D, H, -1)
+        return obs(Sw, pv, side, x)
     po = Pw[:, -1, 1]                                                      # the COM's objects
     live = (po[..., PF["present"]] > 0) & (po[..., PF["hb"]] > 0)
     dist = torch.sqrt(po[..., PF["dx"]] ** 2 + po[..., PF["dy"]] ** 2)
@@ -106,7 +117,7 @@ def main(argv=None) -> int:
         name, path = spec.split("=", 1)
         pol, obs, *_ = load_agent(Path(path).expanduser())
         with torch.no_grad():
-            z = obs(Sw, Pw, side, X)
+            z = observe(obs, Pw)
             d0 = pol.distributions(z, side)
             lr = d0[0].probs
             back = torch.where(dx > 0, lr[..., 1].mean(-1), lr[..., 2].mean(-1))
@@ -122,7 +133,7 @@ def main(argv=None) -> int:
             P_far[:, :, 1] = q
             kls = {}
             for vn, pv in (("no_bullets", P_no), ("far_xy", P_far)):
-                dv = pol.distributions(obs(Sw, pv, side, X), side)
+                dv = pol.distributions(observe(obs, pv), side)
                 kls[vn] = sum(kl_divergence(p, r).flatten(1).sum(-1) for p, r in zip(d0, dv))
         print(f"{name + '  back':26s} " + "  ".join(f"{float(back[m].mean()):>10.3f}" for m in bins.values()))
         print(f"{name + '  D':26s} " + "  ".join(f"{float(dash[m].mean()):>10.3f}" for m in bins.values()))
