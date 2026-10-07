@@ -59,6 +59,7 @@ def main(argv=None) -> int:
     h_back = torch.where(dx_opp[:, None] > 0, A[..., IDX_LEFT], A[..., IDX_RIGHT]).mean(-1)
     h_dash = A[..., IDX_D].mean(-1)
     rows = {"human": {}}
+    pol_rates = {}
     for bn, m in bins.items():
         rows["human"][bn] = (int(m.sum()), float(h_back[m].mean()), float(h_dash[m].mean()))
     for spec in a.policy:
@@ -73,6 +74,7 @@ def main(argv=None) -> int:
                 backs.append(back_prob(d[0].probs, S[sl], side[sl]))
                 dashes.append(d[2].probs[..., IDX_D - 4].mean(-1))
         pb, pd = torch.cat(backs), torch.cat(dashes)
+        pol_rates[name] = (pb, pd)
         rows[name] = {bn: (int(m.sum()), float(pb[m].mean()), float(pd[m].mean()))
                       for bn, m in bins.items()}
     print(f"{'nearest live incoming bullet':30s} " + "  ".join(f"{bn:>11s}" for bn in bins))
@@ -80,6 +82,22 @@ def main(argv=None) -> int:
     for who, r in rows.items():
         print(f"{who + '  P(back)':30s} " + "  ".join(f"{r[bn][1]:>11.3f}" for bn in bins))
         print(f"{who + '  P(D)':30s} " + "  ".join(f"{r[bn][2]:>11.3f}" for bn in bins))
+    # The shortcut test: a bullet is close (< 0.2 stage widths) but the SHOOTER is near or far. In
+    # human play a close bullet usually comes with a close opponent who just fired; the COM's
+    # lingering storms break that. A policy that blocks on the opponent, not the bullet, under-blocks
+    # (relative to humans) only when the shooter is far.
+    close = dist < 0.2
+    opp_far = dx_opp.abs() >= 0.5
+    print("\nbullet within 0.2, shooter near (|dx| < 0.35) vs far (|dx| >= 0.5):")
+    groups = {"shooter near": close & (dx_opp.abs() < 0.35), "shooter far": close & opp_far,
+              "no bullet, shooter far": bins["none"] & opp_far}
+    for gn, m in groups.items():
+        line = f"  {gn:24s} n={int(m.sum()):6,} | human back {float(h_back[m].mean()):.3f}"
+        for name, (pb, pd) in pol_rates.items():
+            line += f" | {name} back {float(pb[m].mean()):.3f}"
+        print(line)
+        rows.setdefault("shortcut", {})[gn] = {"n": int(m.sum()), "human": float(h_back[m].mean()),
+                                               **{n: float(pb[m].mean()) for n, (pb, _) in pol_rates.items()}}
     if a.out:
         a.out.write_text(json.dumps(rows, indent=1))
     return 0
