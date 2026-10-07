@@ -32,8 +32,8 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from sokubot.env.vscom import (MATCH_OVER, NeutralAgent, PolicyAgent, RandomAgent, VsComEnv,
-                               VsComGame)
+from sokubot.env.vscom import (MATCH_OVER, NeutralAgent, PolicyAgent, RandomAgent, TurtleAgent,
+                               VsComEnv, VsComGame)
 
 CIRNO = 16
 
@@ -152,9 +152,11 @@ def game_for(k: int, a, replays: Path) -> VsComGame:
 
 def make_agent(a, k: int):
     if a.agent == "policy":
-        return PolicyAgent(a.policy, sample=not a.greedy)
+        return PolicyAgent(a.policy, sample=not a.greedy, coupled=a.coupled)
     if a.agent == "random":
         return RandomAgent(rate=a.random_rate, seed=a.seed * 1000 + k)
+    if a.agent in ("turtle", "turtle-low"):
+        return TurtleAgent(low=a.agent == "turtle-low")
     return NeutralAgent()
 
 
@@ -272,9 +274,14 @@ def play(k: int, a, replays: Path, tally: Tally, errors: list) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--agent", choices=("policy", "neutral", "random"), default="policy")
+    ap.add_argument("--agent", choices=("policy", "neutral", "random", "turtle", "turtle-low"),
+                    default="policy", help="turtle: hold away every tick (pure blocking); "
+                    "turtle-low: hold down-away")
     ap.add_argument("--policy", type=Path, help="a train_state_ppo / train_state_grpo policy.pt")
     ap.add_argument("--greedy", action="store_true", help="most likely action, not a sample")
+    ap.add_argument("--coupled", action="store_true",
+                    help="probe: one uniform per chunk shared by its ticks (same per-tick marginals, "
+                    "no within-chunk flicker); see SokuPolicy.forward")
     ap.add_argument("--random-rate", type=float, default=0.1)
     ap.add_argument("--games", type=int, default=4)
     ap.add_argument("--matches", type=int, default=20)

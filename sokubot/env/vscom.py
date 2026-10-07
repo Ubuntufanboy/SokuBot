@@ -30,7 +30,7 @@ import numpy as np
 import torch
 
 from sokubot.data.soku import BUTTONS
-from sokubot.data.state import FULL_HP, RowParser
+from sokubot.data.state import CH, FULL_HP, RowParser
 
 PROTOCOL = 2
 # BattleManager matchState, read off the game in the probe: 0 init, 1 round intro, 2 fight,
@@ -264,10 +264,11 @@ class PolicyAgent:
     simulator-trained policy only ever saw full windows of real rows.
     """
 
-    def __init__(self, path: Path, device: str = "cpu", sample: bool = True, side: int = 0):
+    def __init__(self, path: Path, device: str = "cpu", sample: bool = True, side: int = 0,
+                 coupled: bool = False):
         from sokubot.rl.policy_io import load_agent
         self.pol, self.obs, self.H, self.ticks, self.slots, self.meta = load_agent(path, device)
-        self.device, self.sample, self.side = device, sample, side
+        self.device, self.sample, self.side, self.coupled = device, sample, side, coupled
         self.reset()
 
     def reset(self) -> None:
@@ -295,8 +296,28 @@ class PolicyAgent:
             x = x.to(self.device)
         o = self.obs(torch.from_numpy(s)[None].to(self.device),
                      torch.from_numpy(p)[None].to(self.device), sd, x)
-        act = self.pol(o, sd, sample=self.sample).actions[0].cpu().numpy()   # [ticks, 10]
+        act = self.pol(o, sd, sample=self.sample,
+                       coupled=self.coupled).actions[0].cpu().numpy()        # [ticks, 10]
         return buttons_to_words(act)
+
+
+class TurtleAgent:
+    """Holds AWAY from the opponent on every tick and presses nothing else: pure blocking, the
+    reference a trained policy's damage taken is read against. Away is from the sign of dx (where
+    the opponent is), not from facing. `low` holds down-away instead (the crouching guard)."""
+
+    def __init__(self, ticks: int = 5, low: bool = False):
+        self.ticks, self.low = ticks, low
+
+    def reset(self) -> None:
+        pass
+
+    def act(self, t: Tick) -> np.ndarray:
+        btn = np.zeros(len(BUTTONS), np.float32)
+        btn[BUTTONS.index("left" if t.state[0, CH["dx"]] > 0 else "right")] = 1
+        if self.low:
+            btn[BUTTONS.index("down")] = 1
+        return np.repeat(buttons_to_words(btn)[None], self.ticks)
 
 
 class NeutralAgent:

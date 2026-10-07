@@ -187,10 +187,26 @@ class SokuPolicy(nn.Module):
         a[..., list(FREE_BUTTONS)] = free
         return a
 
+    @staticmethod
+    def _inverse_cdf(probs: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+        """Categorical draw: probs [..., K], a uniform u [...] -> index [...] by inverse CDF."""
+        return (probs.cumsum(-1) < u[..., None]).sum(-1).clamp(max=probs.shape[-1] - 1)
+
     def forward(self, z_hist: torch.Tensor, side: torch.Tensor,
-                sample: bool = True) -> PolicyOutput:
+                sample: bool = True, coupled: bool = False) -> PolicyOutput:
+        """`coupled` (sampling only; an evaluation probe, never used in training): ONE uniform
+        per chunk for each axis and each button, shared by every tick and drawn by inverse CDF.
+        Each tick keeps exactly its own marginal, but the ticks are comonotone instead of
+        independent, so a direction or button the policy favours on every tick is held for the
+        whole chunk rather than flickering. The log-prob is still the factorized one."""
         d_lr, d_ud, d_btn = self.distributions(z_hist, side)
-        if sample:
+        if sample and coupled:
+            B, T, _ = d_lr.probs.shape
+            dev = d_lr.probs.device
+            lr_i = self._inverse_cdf(d_lr.probs, torch.rand(B, 1, device=dev).expand(B, T))
+            ud_i = self._inverse_cdf(d_ud.probs, torch.rand(B, 1, device=dev).expand(B, T))
+            free = (torch.rand(B, 1, N_FREE, device=dev) < d_btn.probs).float()
+        elif sample:
             lr_i, ud_i = d_lr.sample(), d_ud.sample()
             free = d_btn.sample()
         else:

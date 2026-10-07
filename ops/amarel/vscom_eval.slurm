@@ -8,7 +8,9 @@
 #SBATCH --exclude=halk[0001-0159]
 #
 # A fixed evaluation schedule against the COM: one array task per (policy, level, COM character)
-# line of $PLAN ("name path level char"), MATCHES matches each, over 2 games. Then
+# line of $PLAN ("name path level char [extra vscom_play args]"), MATCHES matches each, over 2
+# games. Extra args override the defaults (argparse keeps the last): e.g. "--coupled --capture",
+# or "--agent turtle" (path is then unused; write "-"). Then
 #   python -m scripts.vscom_eval_report $OUT
 # for the per-arm tables (Wilson intervals, per character, milestone 2).
 #
@@ -21,11 +23,11 @@ set -uo pipefail
 cd ~/SokuBot
 : "${PLAN:?}"; : "${OUT:?}"
 M=${MATCHES:-10}
-read -r name path level char < <(sed -n "${SLURM_ARRAY_TASK_ID}p" "$PLAN")
+read -r name path level char extra < <(sed -n "${SLURM_ARRAY_TASK_ID}p" "$PLAN")
 tag="${name}_L${level}_c${char}"
 echo "== $(date -Is) $tag on $(hostname) | $(cat DEPLOYED)"
 mkdir -p "$OUT"
 ~/venvs/sokubot/bin/python -m scripts.vscom_play --agent policy --policy "$path" --level "$level" \
     --p2-char "$char" --games 2 --matches "$M" --cpus-per-game 4 \
     --game-base "/scratch/$USER/sfe-game-base" \
-    --work "/scratch/$USER/vscom-eval/$tag" --out "$OUT/$tag.json" 2>&1 | tail -3
+    --work "/scratch/$USER/vscom-eval/$tag" --out "$OUT/$tag.json" ${extra:-} 2>&1 | tail -3
