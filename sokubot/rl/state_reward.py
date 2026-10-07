@@ -169,9 +169,11 @@ class StateRewardConfig:
     #
     # Added 2026-10-07 from the expert review of the vs-COM bot ("does not respect projectiles:
     # fly-grazes and never blocks them"; asked for: penalise projectile hits more, reward blocking
-    # them a little more). Measured beforehand (scripts/damage_sources): against the COM zoners
-    # the bot loses 41-66% of its HP with the opponent 0.3 stage widths away or more, Cirno
-    # players in the human replays 6-11%.
+    # them a little more). Measured with this definition (scripts/ranged_rates, 2026-10-07, BC's
+    # vs-COM captures against Patchouli, Yuyuko and Yukari vs Cirno players in the human replays
+    # against the same characters): the bot loses 54% of its HP at range (47-61%), humans 11%
+    # (7-13%); the bot spends 58% of its decisions at range, humans 25% (the COM keeps away); per
+    # decision at range the bot loses 2.1x the HP and starts a block half as often.
     #
     # "Ranged" is read off the state alone: the opponent at least `ranged_far` stage widths away
     # (2-D) at BOTH ends of the step, so whatever lands then is a bullet, a beam or a ranged spell.
@@ -184,7 +186,11 @@ class StateRewardConfig:
     #   ranged_block  paid when `guarding` (the game's correct-guard blockstun, not "holding
     #                 back") turns on in such a step, so a block held through a stream is paid
     #                 once. This one CAN be farmed by turtling against a spamming COM; spirit and
-    #                 `crush` bound it, and its weight is set against the measured onset rate.
+    #                 `crush` bound it, and its weight is set against the measured onset rate:
+    #                 min(0.25 x the median ranged hit, 0.10 x dealt / the human onset rate)
+    #                 = min(0.25 x 0.0177, 0.090) = 0.0044 a block. Blocks at range are rare
+    #                 (0.0008 a decision for the bot, 0.0007 for humans), so at the bot's rate it
+    #                 is ~0.5% of the damage it deals.
     #
     # Both default to 0: every existing run and the evaluation reward are unchanged.
     ranged_taken: float = 0.0
