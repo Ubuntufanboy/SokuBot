@@ -162,11 +162,16 @@ class AgentLink:
         return Tick(ms, rnd, (s1, s2), words, state, proj, hp, self.match[:2], hand, act)
 
     def send(self, words) -> None:
+        """[ticks] words for the agent's chair (an A line), or [2, ticks]: the agent's chair, then
+        the other one (a B line; versus only, SFE_VERSUS=1 -- the game ignores the second half
+        against the COM)."""
         assert self._conn is not None, "not connected"
-        w = np.asarray(words, dtype=np.int64).reshape(-1)
-        if len(w) != self.ticks:
-            raise ValueError(f"{len(w)} words for {self.ticks} ticks")
-        self._conn.sendall(("A " + " ".join(str(int(x)) for x in w) + "\n").encode())
+        w = np.asarray(words, dtype=np.int64)
+        both = w.ndim == 2
+        if w.shape[-1] != self.ticks or (both and w.shape[0] != 2) or w.ndim > 2:
+            raise ValueError(f"words of shape {w.shape}, expected ({self.ticks},) or (2, {self.ticks})")
+        line = ("B " if both else "A ") + " ".join(str(int(x)) for x in w.reshape(-1))
+        self._conn.sendall((line + "\n").encode())
 
     def close(self) -> None:
         for s in (self._conn, self._srv):
@@ -407,6 +412,28 @@ class GuardOverride:
 
     def round_stats(self) -> dict:
         return dict(self._n)
+
+
+class TwoChairs:
+    """Versus: one agent for each chair, in one lockstep link. act() -> [2, ticks] words (P1's
+    agent first, the one the game calls the agent's chair with SFE_AGENT_SIDE=1), which
+    AgentLink.send turns into a B line. The P2 agent must observe as P2 (PolicyAgent(side=1)).
+    round_stats() reports the first agent's, if it has any."""
+
+    def __init__(self, first, second):
+        self.first, self.second = first, second
+
+    def reset(self) -> None:
+        self.first.reset()
+        self.second.reset()
+
+    def act(self, t: Tick) -> np.ndarray:
+        return np.stack([np.asarray(self.first.act(t)), np.asarray(self.second.act(t))])
+
+    def __getattr__(self, name):
+        if name == "round_stats" and hasattr(self.first, "round_stats"):
+            return self.first.round_stats
+        raise AttributeError(name)
 
 
 class TurtleAgent:

@@ -88,3 +88,29 @@ def test_the_override_holds_away_only_when_a_hit_is_imminent_and_counts_why():
     assert (off.act(tick(com_dx=-0.1, com_action=305)) == inner.words).all()   # bullets only
     g.reset()
     assert g.round_stats()["decisions"] == 0
+
+
+def test_two_chairs_answers_with_both_chunks_and_the_link_sends_a_B_line():
+    from sokubot.env.vscom import AgentLink, TwoChairs
+    a, b = Fixed(), Fixed()
+    b.words = b.words * 0 + 3
+    tc = TwoChairs(a, b)
+    tc.reset()
+    w = tc.act(tick())
+    assert w.shape == (2, 5) and (w[0] == a.words).all() and (w[1] == 3).all()
+
+    class Conn:
+        sent = b""
+
+        def sendall(self, data):
+            Conn.sent += data
+    link = object.__new__(AgentLink)
+    link._conn, link.ticks = Conn(), 5
+    link.send(a.words)
+    link.send(w)
+    lines = Conn.sent.decode().splitlines()
+    assert lines[0].startswith("A ") and len(lines[0].split()) == 6
+    assert lines[1].startswith("B ") and lines[1].split()[6:] == ["3"] * 5
+    import pytest
+    with pytest.raises(ValueError):
+        link.send(np.zeros((3, 5)))

@@ -33,7 +33,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from sokubot.env.vscom import (MATCH_OVER, GuardOverride, NeutralAgent, PolicyAgent, RandomAgent,
-                               TurtleAgent, VsComEnv, VsComGame)
+                               TurtleAgent, TwoChairs, VsComEnv, VsComGame)
 
 CIRNO = 16
 
@@ -132,6 +132,12 @@ def game_for(k: int, a, replays: Path) -> VsComGame:
         # P1's 20 cards, written over the deck the menu-free start builds (which is NOT the
         # profile's slot: SFE session.cpp, overrideP1Deck).
         env["SFE_P1_DECK_CARDS"] = a.p1_deck_cards
+    if getattr(a, "versus", False):
+        # A real versus match (menu-free, looped), not vs COM: the agent link drives P1, and with
+        # --p2-policy P2 as well (B lines). Without one, P2 reads whatever device the game has.
+        env.update({"SFE_VERSUS": "1", "SFE_AGENT_SIDE": "1"})
+        if a.p2_deck_cards:
+            env["SFE_P2_DECK_CARDS"] = a.p2_deck_cards
     if getattr(a, "p2_char_weights", ""):
         # The opponent curriculum: still a random COM character every match, drawn by weight.
         env["SFE_P2_CHAR_WEIGHTS"] = a.p2_char_weights
@@ -155,6 +161,9 @@ def make_agent(a, k: int):
     if a.guard != "none":
         agent = GuardOverride(agent, horizon=a.guard_horizon, bullets=True,
                               close=a.guard == "all", spells=a.guard == "all")
+    if a.p2_policy:
+        # Versus: the second chair is a policy too, observing as P2, in the same lockstep link.
+        agent = TwoChairs(agent, PolicyAgent(a.p2_policy, side=1, couple=a.p2_couple))
     return agent
 
 
@@ -293,6 +302,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="probe: one uniform per chunk shared by its ticks, for the directions, the "
                     "buttons or both (same per-tick marginals, no within-chunk flicker); see "
                     "SokuPolicy.forward")
+    ap.add_argument("--versus", action="store_true",
+                    help="a versus match instead of vs COM (needs a DLL with B lines for --p2-policy)")
+    ap.add_argument("--p2-policy", type=Path, default=None,
+                    help="versus: a policy for P2 (e.g. a BC Yuyuko), observing as P2")
+    ap.add_argument("--p2-couple", choices=("none", "all", "dir", "btn"), default="none")
+    ap.add_argument("--p2-deck-cards", default="", help="versus: P2's 20 cards, comma-separated")
     ap.add_argument("--guard", choices=("none", "bullets", "all"), default="none",
                     help="probe: the timed-block oracle (vscom.GuardOverride) around the agent: hold "
                     "away when a bullet is due within --guard-horizon ticks (bullets), or also when "
@@ -338,6 +353,10 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     if a.agent == "policy" and a.policy is None:
         ap.error("--agent policy needs --policy")
+    if (a.p2_policy or a.p2_deck_cards) and not a.versus:
+        ap.error("--p2-policy / --p2-deck-cards are for --versus (vs COM, P2 is the COM)")
+    if a.versus and a.p2_char < 0:
+        ap.error("--versus needs a fixed --p2-char")
     a.work.mkdir(parents=True, exist_ok=True)
     a.local.mkdir(parents=True, exist_ok=True)
     replays = a.local / "replays"
@@ -348,7 +367,8 @@ def main(argv: list[str] | None = None) -> int:
         a.out.parent.mkdir(parents=True, exist_ok=True)
 
     print(f"vs COM: {a.agent}{' ' + str(a.policy) if a.policy else ''} | level {a.level} | "
-          f"P1 char {a.p1_char} vs COM char {a.p2_char} | {a.games} games, {a.matches} matches",
+          f"P1 char {a.p1_char} vs {'P2 ' + str(a.p2_policy) if a.versus else 'COM'} char"
+          f" {a.p2_char} | {a.games} games, {a.matches} matches",
           flush=True)
     tally, errors = Tally(a.matches, a.out, a.seconds), []
     threads = [threading.Thread(target=play, args=(k, a, replays, tally, errors), daemon=True)
@@ -360,7 +380,8 @@ def main(argv: list[str] | None = None) -> int:
         t.join()
     s = tally.summary()
     s.update({"agent": a.agent, "policy": str(a.policy) if a.policy else None, "level": a.level,
-              "p1_char": a.p1_char, "p2_char": a.p2_char, "errors": errors})
+              "p1_char": a.p1_char, "p2_char": a.p2_char, "errors": errors,
+              "versus": a.versus, "p2_policy": str(a.p2_policy) if a.p2_policy else None})
     lo, hi = s["match_win_ci95"]
     print(f"\nmatches won {s['match_wins']}/{s['matches']} = "
           f"{(s['match_win_rate'] or 0):.3f} [95% CI {lo:.3f}, {hi:.3f}] | rounds won "
