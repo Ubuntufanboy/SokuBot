@@ -4,6 +4,11 @@
         --selection ~/sokureplays/selection.jsonl --meta ~/sokureplays/meta_sel.json \
         --out /scratch/ajt270/bc-bank --workers 60 [--limit 500]
 
+`--char 7` (2026-10-08) clones the OTHER chair instead: the side playing that character, in the
+replays that have it (every replay is a Cirno game, so its opponents are what there is). Replays
+then weigh equally: the selection's weights describe the Cirno player's league mix, not theirs.
+The arrays are the same; replays.json's `side` is the cloned side, and `char` names it.
+
 One array set at DECISION rate (every 5 game ticks), Cirno's side only, written as .npy files so
 the trainer can memory-map them:
 
@@ -124,6 +129,17 @@ def one_replay(job: tuple) -> dict:
             "ROW": rows.astype(np.int32)}
 
 
+def clone_record(rec: dict, m: dict, char: int) -> dict | None:
+    """The selection record to bank for character `char`: Cirno's as selected, or the side playing
+    `char` (exactly one side must), weighted 1. None: this replay has no such player."""
+    if char == CIRNO:
+        return rec
+    sides = [k for k, c in enumerate((m["serverCharacter"], m["clientCharacter"])) if c == char]
+    if len(sides) != 1:
+        return None
+    return {**rec, "side": sides[0], "weight": 1.0, "char": char}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--captures", type=Path, required=True)
@@ -132,6 +148,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--char", type=int, default=CIRNO,
+                    help="clone the side playing this character (default Cirno, the selection's side)")
     a = ap.parse_args(argv)
     sel = {int(json.loads(l)["id"]): json.loads(l) for l in a.selection.open() if l.strip()}
     meta = {int(k): v for k, v in json.loads(a.meta.read_text()).items()}
@@ -139,8 +157,11 @@ def main(argv: list[str] | None = None) -> int:
     jobs = []
     for p in paths:
         rid = int(p.parent.name.split("-")[0])
-        if rid in sel and rid in meta:
-            jobs.append((p, sel[rid], meta[rid]))
+        if rid not in sel or rid not in meta:
+            continue
+        rec = clone_record(sel[rid], meta[rid], a.char)
+        if rec is not None:
+            jobs.append((p, rec, meta[rid]))
     if a.limit:
         jobs = jobs[:a.limit]
     print(f"{len(paths)} captures, {len(jobs)} in the selection", flush=True)
