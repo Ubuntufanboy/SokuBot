@@ -32,8 +32,8 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from sokubot.env.vscom import (MATCH_OVER, NeutralAgent, PolicyAgent, RandomAgent, TurtleAgent,
-                               VsComEnv, VsComGame)
+from sokubot.env.vscom import (MATCH_OVER, GuardOverride, NeutralAgent, PolicyAgent, RandomAgent,
+                               TurtleAgent, VsComEnv, VsComGame)
 
 CIRNO = 16
 
@@ -151,6 +151,14 @@ def game_for(k: int, a, replays: Path) -> VsComGame:
 
 
 def make_agent(a, k: int):
+    agent = _make_agent(a, k)
+    if a.guard != "none":
+        agent = GuardOverride(agent, horizon=a.guard_horizon, bullets=True,
+                              close=a.guard == "all", spells=a.guard == "all")
+    return agent
+
+
+def _make_agent(a, k: int):
     if a.agent == "policy":
         return PolicyAgent(a.policy, sample=not a.greedy, couple=a.couple, sticky=a.sticky)
     if a.agent == "random":
@@ -255,6 +263,8 @@ def play(k: int, a, replays: Path, tally: Tally, errors: list) -> None:
                        "round": t.round, "won": bool(won), "p1_hp": t.hp_frac[0],
                        "p2_hp": t.hp_frac[1], "decisions": n, "seconds": time.monotonic() - t0,
                        "match_state": t.match_state, "score": list(t.score)}
+                if hasattr(agent, "round_stats"):
+                    rec["agent_stats"] = agent.round_stats()
                 tally.round_done(rec)
                 match_rounds.append(rec)
                 score = t.score
@@ -283,6 +293,11 @@ def main(argv: list[str] | None = None) -> int:
                     help="probe: one uniform per chunk shared by its ticks, for the directions, the "
                     "buttons or both (same per-tick marginals, no within-chunk flicker); see "
                     "SokuPolicy.forward")
+    ap.add_argument("--guard", choices=("none", "bullets", "all"), default="none",
+                    help="probe: the timed-block oracle (vscom.GuardOverride) around the agent: hold "
+                    "away when a bullet is due within --guard-horizon ticks (bullets), or also when "
+                    "the COM attacks within reach or casts a spell (all)")
+    ap.add_argument("--guard-horizon", type=float, default=30.0)
     ap.add_argument("--sticky", type=float, default=0.0,
                     help="probe, with --couple all: keep the last chunk's uniforms with this "
                     "probability, so holds span 1/(1-p) chunks; see vscom.PolicyAgent")

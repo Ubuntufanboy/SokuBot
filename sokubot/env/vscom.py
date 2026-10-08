@@ -30,7 +30,7 @@ import numpy as np
 import torch
 
 from sokubot.data.soku import BUTTONS
-from sokubot.data.state import CH, FULL_HP, RowParser
+from sokubot.data.state import CH, FULL_HP, PROJ_FEATURES, STAGE_SPAN, VEL_SCALE, RowParser
 
 PROTOCOL = 2
 # BattleManager matchState, read off the game in the probe: 0 init, 1 round intro, 2 fight,
@@ -62,6 +62,7 @@ class Tick:
     hp: tuple[int, int]             # raw HP, FULL_HP = full
     chars: tuple[int, int] = (-1, -1)   # this match's characters, P1 then the COM
     hand: np.ndarray | None = None      # [2, len(HAND_COLUMNS)] raw card hand; None: old DLL
+    actions: tuple[int, int] = (-1, -1)  # SokuLib action ids, P1 then the COM (evaluation probes)
 
     @property
     def fight(self) -> bool:
@@ -140,6 +141,7 @@ class AgentLink:
         self.parser = RowParser(self.header, "vscom")
         cols = self.header.split(",")
         self._hp_cols = (cols.index("p1_hp"), cols.index("p2_hp"))
+        self._act_cols = (cols.index("p1_action"), cols.index("p2_action"))
 
     def recv(self, timeout: float = 60.0) -> Tick:
         line = self._line(timeout)
@@ -156,7 +158,8 @@ class AgentLink:
         state, proj, hand = self.parser.parse_full(row)
         cells = row.split(",")
         hp = (int(cells[self._hp_cols[0]]), int(cells[self._hp_cols[1]]))
-        return Tick(ms, rnd, (s1, s2), words, state, proj, hp, self.match[:2], hand)
+        act = (int(float(cells[self._act_cols[0]])), int(float(cells[self._act_cols[1]])))
+        return Tick(ms, rnd, (s1, s2), words, state, proj, hp, self.match[:2], hand, act)
 
     def send(self, words) -> None:
         assert self._conn is not None, "not connected"
@@ -319,6 +322,91 @@ class PolicyAgent:
             act = self.pol(o, sd, sample=self.sample,
                            couple=self.couple).actions[0].cpu().numpy()      # [ticks, 10]
         return buttons_to_words(act)
+
+
+# ---------------------------------------------------------------------------------------------
+# The timed-block override (an evaluation probe, never part of training)
+# ---------------------------------------------------------------------------------------------
+_PF = {f: i for i, f in enumerate(PROJ_FEATURES)}
+
+
+def imminent_bullet(state: np.ndarray, proj: np.ndarray, horizon: float) -> bool:
+    """state [2, C], proj [2, K, F] raw with P1 = me. True if a COM object with a live hitbox is on
+    me now, or will pass within HIT_PX of my centre within `horizon` ticks. The closest approach is
+    taken at its velocity RELATIVE to mine, in 2-D, with threat.py's hurtbox centre and radius,
+    over every slot the game sends (not only the policy's 8)."""
+    from sokubot.rl.threat import CENTRE_Y, HIT_PX
+    p = np.asarray(proj[1], dtype=np.float64)
+    live = (p[:, _PF["present"]] > 0) & (p[:, _PF["hb"]] > 0)
+    if not live.any():
+        return False
+    dx = p[:, _PF["dx"]] * STAGE_SPAN
+    dy = p[:, _PF["dy"]] * STAGE_SPAN - CENTRE_Y
+    vx = (p[:, _PF["vx"]] - state[0, CH["vx"]]) * VEL_SCALE
+    vy = (p[:, _PF["vy"]] - state[0, CH["vy"]]) * VEL_SCALE
+    vv, dv = vx * vx + vy * vy, dx * vx + dy * vy
+    approaching = (dv < 0) & (vv > 0.25)
+    t = np.where(approaching, -dv / np.maximum(vv, 0.25), 0.0)
+    miss = np.hypot(dx + vx * t, dy + vy * t)
+    on_now = np.hypot(dx, dy) < HIT_PX
+    return bool((live & ((approaching & (t <= horizon) & (miss < HIT_PX)) | on_now)).any())
+
+
+def com_attacking_close(t: Tick, reach: float = 0.3) -> bool:
+    """The COM is within `reach` stage widths (2-D) and in an attack, skill or spell action
+    (SokuLib 300-699), or has a live melee hitbox."""
+    sep = float(np.hypot(t.state[0, CH["dx"]], t.state[0, CH["dy"]]))
+    return sep <= reach and (300 <= t.actions[1] < 700 or t.state[1, CH["hitboxes"]] > 0)
+
+
+def com_spell(t: Tick) -> bool:
+    """The COM is in a spell card action (SokuLib 600-699), at any range."""
+    return 600 <= t.actions[1] < 700
+
+
+class GuardOverride:
+    """An oracle that blocks on time: wraps an agent, which still decides every chunk (its history
+    stays its own), and replaces the chunk with "hold AWAY, nothing else" whenever a hit is
+    imminent: a bullet due within `horizon` ticks (`bullets`), the COM attacking within reach
+    (`close`), or a COM spell card (`spells`). Away is from the sign of dx, as TurtleAgent.
+    It reads privileged game state, so it is a measuring instrument (what would timed blocking be
+    worth?), not something to deploy. Per-round trigger counts come back through round_stats()."""
+
+    def __init__(self, inner, horizon: float = 30.0, bullets: bool = True, close: bool = True,
+                 spells: bool = True, ticks: int = 5):
+        self.inner, self.horizon, self.ticks = inner, horizon, ticks
+        self.bullets, self.close, self.spells = bullets, close, spells
+        self._n = self._zero()
+
+    @staticmethod
+    def _zero() -> dict:
+        return {k: 0 for k in ("decisions", "overridden", "overridden_free", "bullet", "close",
+                               "spell")}
+
+    def reset(self) -> None:
+        self.inner.reset()
+        self._n = self._zero()
+
+    def act(self, t: Tick) -> np.ndarray:
+        words = self.inner.act(t)
+        b = self.bullets and imminent_bullet(t.state, t.proj, self.horizon)
+        c = self.close and com_attacking_close(t)
+        s = self.spells and com_spell(t)
+        n = self._n
+        n["decisions"] += 1
+        n["bullet"] += int(b)
+        n["close"] += int(c)
+        n["spell"] += int(s)
+        if not (b or c or s):
+            return words
+        n["overridden"] += 1
+        n["overridden_free"] += int(0 <= t.actions[0] < 50)
+        btn = np.zeros(len(BUTTONS), np.float32)
+        btn[BUTTONS.index("left" if t.state[0, CH["dx"]] > 0 else "right")] = 1
+        return np.repeat(buttons_to_words(btn)[None], self.ticks)
+
+    def round_stats(self) -> dict:
+        return dict(self._n)
 
 
 class TurtleAgent:
