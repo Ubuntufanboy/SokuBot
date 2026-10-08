@@ -265,16 +265,33 @@ class PolicyAgent:
     """
 
     def __init__(self, path: Path, device: str = "cpu", sample: bool = True, side: int = 0,
-                 coupled: bool = False):
+                 couple: str = "none", sticky: float = 0.0):
+        """`couple`: SokuPolicy.forward's probe. `sticky` (needs couple="all"): each chunk keeps
+        the previous chunk's uniform, per axis and per button, with this probability, so a hold
+        lasts 1 / (1 - sticky) chunks on average instead of one; reset every round."""
         from sokubot.rl.policy_io import load_agent
+        if sticky and (couple != "all" or not sample or not 0.0 < sticky < 1.0):
+            raise ValueError("sticky needs couple='all', sampling, and 0 < sticky < 1")
         self.pol, self.obs, self.H, self.ticks, self.slots, self.meta = load_agent(path, device)
-        self.device, self.sample, self.side, self.coupled = device, sample, side, coupled
+        self.device, self.sample, self.side, self.couple = device, sample, side, couple
+        self.sticky = sticky
         self.reset()
 
     def reset(self) -> None:
         self._s: deque = deque(maxlen=self.H)
         self._p: deque = deque(maxlen=self.H)
         self._h: deque = deque(maxlen=self.H)
+        self._u: tuple | None = None
+
+    def _uniforms(self) -> tuple:
+        """(u_lr, u_ud, u_btn) for this chunk: fresh, or each kept from the last with `sticky`."""
+        from sokubot.rl.policy import N_FREE
+        fresh = (torch.rand(1, 1), torch.rand(1, 1), torch.rand(1, 1, N_FREE))
+        if self._u is not None:
+            fresh = tuple(torch.where(torch.rand(f.shape) < self.sticky, old, f)
+                          for old, f in zip(self._u, fresh))
+        self._u = fresh
+        return tuple(u.to(self.device) for u in fresh)
 
     @torch.no_grad()
     def act(self, t: Tick) -> np.ndarray:
@@ -296,8 +313,11 @@ class PolicyAgent:
             x = x.to(self.device)
         o = self.obs(torch.from_numpy(s)[None].to(self.device),
                      torch.from_numpy(p)[None].to(self.device), sd, x)
-        act = self.pol(o, sd, sample=self.sample,
-                       coupled=self.coupled).actions[0].cpu().numpy()        # [ticks, 10]
+        if self.sticky:
+            act = self.pol.from_uniforms(o, sd, *self._uniforms())[0].cpu().numpy()
+        else:
+            act = self.pol(o, sd, sample=self.sample,
+                           couple=self.couple).actions[0].cpu().numpy()      # [ticks, 10]
         return buttons_to_words(act)
 
 

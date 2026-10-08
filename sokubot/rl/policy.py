@@ -192,23 +192,43 @@ class SokuPolicy(nn.Module):
         """Categorical draw: probs [..., K], a uniform u [...] -> index [...] by inverse CDF."""
         return (probs.cumsum(-1) < u[..., None]).sum(-1).clamp(max=probs.shape[-1] - 1)
 
-    def forward(self, z_hist: torch.Tensor, side: torch.Tensor,
-                sample: bool = True, coupled: bool = False) -> PolicyOutput:
-        """`coupled` (sampling only; an evaluation probe, never used in training): ONE uniform
-        per chunk for each axis and each button, shared by every tick and drawn by inverse CDF.
-        Each tick keeps exactly its own marginal, but the ticks are comonotone instead of
-        independent, so a direction or button the policy favours on every tick is held for the
-        whole chunk rather than flickering. The log-prob is still the factorized one."""
+    COUPLE_MODES = ("none", "all", "dir", "btn")
+
+    @torch.no_grad()
+    def from_uniforms(self, z_hist: torch.Tensor, side: torch.Tensor, u_lr: torch.Tensor,
+                      u_ud: torch.Tensor, u_btn: torch.Tensor) -> torch.Tensor:
+        """Actions [B, ticks, 10] from caller-held uniforms (u_lr, u_ud [B, 1]; u_btn [B, 1,
+        N_FREE]), shared by every tick: `forward(couple="all")` with the draws exposed, so a
+        caller can carry them across chunks (vscom.PolicyAgent's `sticky` probe)."""
         d_lr, d_ud, d_btn = self.distributions(z_hist, side)
-        if sample and coupled:
+        B, T, _ = d_lr.probs.shape
+        return self._assemble(self._inverse_cdf(d_lr.probs, u_lr.expand(B, T)),
+                              self._inverse_cdf(d_ud.probs, u_ud.expand(B, T)),
+                              (u_btn < d_btn.probs).float())
+
+    def forward(self, z_hist: torch.Tensor, side: torch.Tensor,
+                sample: bool = True, couple: str = "none") -> PolicyOutput:
+        """`couple` (sampling only; an evaluation probe, never used in training): ONE uniform per
+        chunk, shared by every tick and drawn by inverse CDF, for the two direction axes ("dir"),
+        the six buttons ("btn"), or both ("all"). Each tick keeps exactly its own marginal, but
+        the coupled ticks are comonotone instead of independent, so a direction or button the
+        policy favours on every tick is held for the whole chunk rather than flickering. The
+        log-prob is still the factorized one."""
+        if couple not in self.COUPLE_MODES:
+            raise ValueError(f"couple must be one of {self.COUPLE_MODES}, not {couple!r}")
+        d_lr, d_ud, d_btn = self.distributions(z_hist, side)
+        if sample:
             B, T, _ = d_lr.probs.shape
             dev = d_lr.probs.device
-            lr_i = self._inverse_cdf(d_lr.probs, torch.rand(B, 1, device=dev).expand(B, T))
-            ud_i = self._inverse_cdf(d_ud.probs, torch.rand(B, 1, device=dev).expand(B, T))
-            free = (torch.rand(B, 1, N_FREE, device=dev) < d_btn.probs).float()
-        elif sample:
-            lr_i, ud_i = d_lr.sample(), d_ud.sample()
-            free = d_btn.sample()
+            if couple in ("all", "dir"):
+                lr_i = self._inverse_cdf(d_lr.probs, torch.rand(B, 1, device=dev).expand(B, T))
+                ud_i = self._inverse_cdf(d_ud.probs, torch.rand(B, 1, device=dev).expand(B, T))
+            else:
+                lr_i, ud_i = d_lr.sample(), d_ud.sample()
+            if couple in ("all", "btn"):
+                free = (torch.rand(B, 1, N_FREE, device=dev) < d_btn.probs).float()
+            else:
+                free = d_btn.sample()
         else:
             lr_i, ud_i = d_lr.probs.argmax(-1), d_ud.probs.argmax(-1)
             free = (d_btn.probs > 0.5).float()

@@ -9,7 +9,7 @@
 #
 # A fixed evaluation schedule against the COM: one array task per (policy, level, COM character)
 # line of $PLAN ("name path level char [extra vscom_play args]"), MATCHES matches each, over 2
-# games. Extra args override the defaults (argparse keeps the last): e.g. "--coupled --capture",
+# games. Extra args override the defaults (argparse keeps the last): e.g. "--couple all --capture",
 # or "--agent turtle" (path is then unused; write "-"). Then
 #   python -m scripts.vscom_eval_report $OUT
 # for the per-arm tables (Wilson intervals, per character, milestone 2).
