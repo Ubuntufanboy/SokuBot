@@ -8,7 +8,7 @@ opponent in versus.
 Per side-of-Cirno capture (one row per game tick after dedup on battle_frame), over FIGHT ticks:
   damage taken / dealt per second (HP fractions over fight seconds), real hit sequences per
   minute (a sequence = HP drops with < 60 ticks between them; chip through a guard excluded),
-  rounds and Cirno's round wins (who reached 0 first), the share of time Cirno is committed
+  rounds and Cirno's round wins (who reached 0 first; with --profile-other, the other chair's), the share of time Cirno is committed
   (dash, attack, skill, spell) or in blockstun, and REACTIVITY: how often the opponent starts an
   attack (an action entering 300-699) within 20 ticks of Cirno starting a commitment, against
   within 20 ticks of a random free tick, and the ratio of the two.
@@ -122,6 +122,9 @@ def main(argv=None) -> int:
     ap.add_argument("--bank", type=Path, default=None, help="human replays: the Cirno bank's replays.json")
     ap.add_argument("--captures", type=Path, default=None, help="human replay captures (statecap)")
     ap.add_argument("--opponent", type=int, default=7)
+    ap.add_argument("--profile-other", action="store_true",
+                    help="profile the OTHER chair (Cirno's opponent: P2 in --dirs, the non-Cirno "
+                    "side in replays), e.g. to compare a cloned Yuyuko with human Yuyuko players")
     ap.add_argument("--n", type=int, default=300)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--json", type=Path, default=None)
@@ -131,13 +134,14 @@ def main(argv=None) -> int:
     files: list[tuple[str, int]] = []
     for pat in a.dirs:
         for d in glob.glob(str(Path(pat).expanduser())):
-            files += [(f, 0) for f in glob.glob(f"{d}/out*/*/inputs.csv")]
+            files += [(f, int(a.profile_other)) for f in glob.glob(f"{d}/out*/*/inputs.csv")]
     if a.bank:
         reps = json.loads((a.bank / "replays.json").read_text())
         where = {p.split("/")[-2]: p for p in glob.glob(str(a.captures / "w*" / "*" / "inputs.csv.gz"))}
         pool = [r for r in reps if r["chars"][1 - r["side"]] == a.opponent and r["dir"] in where]
         for k in rng.choice(len(pool), size=min(a.n, len(pool)), replace=False):
-            files.append((where[pool[k]["dir"]], pool[k]["side"]))
+            side = pool[k]["side"]
+            files.append((where[pool[k]["dir"]], 1 - side if a.profile_other else side))
     for f, me in files:
         tally(read(f, me), acc, rng)
     out = report(a.name, acc)
