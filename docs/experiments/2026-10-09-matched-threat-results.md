@@ -55,7 +55,7 @@ ticks / the hit hazard:
 
 * **Humans answer a threat with a held guard more than half the time; the bots, 6-10%.**
 * **The bots answer with a PARTIAL guard 30-35% of the time; humans, 7%.** This is the per-tick
-  flicker of [the flicker test] showing up exactly where it matters.
+  flicker of the 2026-10-08 flicker test showing up exactly where it matters.
 * **Even the bots' FULL guards are hit 7.5-54% of the time, against humans' 1.0%.**
   * The counts are small: bot guard cells hold 46-248 threatened ticks with 8-37 hits, against
     humans' 14,867 and 143.
