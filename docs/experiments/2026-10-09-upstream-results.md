@@ -127,7 +127,40 @@ The inputs agree within 0.02 everywhere.
   * Ceiling: free-state hits are a minority of the excess, and the oracle found the bot free on
     only 15% of its firings. Expect a small effect; a null would not refute the diagnosis.
 * **Commitment exposure** (where most of the excess is). The bot dashes/flies and uses skills more,
-  at range, and is hit 1.6-1.9x as often per committed minute. Any fix has to change WHEN it
-  commits.
+  at range. Any fix has to change WHEN it commits. Its ceiling and its evidence:
+  * Per the oracle post-hoc, 49% of the hits taken while committed came from attacks NOT visible
+    when the commitment began. "Commit less while a threat is on course" reaches about half of the
+    committed excess at most.
+  * A partial null already exists. Coupling (not threat-timed) cut attack onsets 274 -> 71/min and
+    committed hits 10.2 -> 7.1/min, but total hits did not move; they migrated to free time.
+  * Do NOT cite "hit 1.6-1.9x as often per committed minute" as the bot's fault. It is a bot-vs-human
+    hazard confounded by the opponent: the COM starts an attack within 20 frames of a commitment 2.2x
+    as often as after random frames, while human opponents do so 1.1x.
+
+## Confidence (added 2026-10-09, after the user asked how sure this is)
+
+* **Established** (pre-registered, controlled, replicated in BC/PPO and vs COM/clone):
+  * the gap is damage taken from visible threats, at human-level exposure, 2.5-3.2x per matched
+    threat;
+  * not perception, the action id, flicker or sampling;
+  * a held guard works.
+* **Inferred, NOT tested:** "closed-loop covariate shift in the approach" as THE root cause.
+  * The decompositions are accounting, not causation.
+  * F3 still has a large within-bin gap: on jumps P(away) is 0.55 on human states against 0.23-0.27
+    on the bot's.
+  * As phrased it cannot be falsified, because any imperfect BC drifts closed-loop.
+  * The free-state checks (guard shift, upstream) explain a part that holds NONE of the excess per
+    fight-minute (bot free-time hits 0.47-0.90/min against human 0.88). They matter only through
+    migration: once commitment falls, free-state guarding becomes the bottleneck.
+* **Not excluded: copycat-style causal confusion.** The BC may guard well on human states mostly by
+  continuing the human's ongoing retreat (walk-back gives 0.92), not by reading the threat. The
+  offline discriminator: on human threatened states, perturb the threat inputs with posture and
+  history fixed, and the reverse; see which moves P(away).
+* **The causal test for the commitment lead (proposed, not run).** Mask only NEW commitments
+  (buttons, dash) while a visible threat is on course; leave movement to the policy; add an A/A
+  control.
+  * Taken unchanged: the lead dies.
+  * Hits migrate to free time: the two-piece story holds.
+  * Taken falls with dealt intact: the lead is confirmed.
 * **State-distribution matching** (GAIL/AIRL-style discriminator reward in PPO) addresses the drift
   as a whole: range, dash/flight share, sustained defence. It is the largest build.
