@@ -224,7 +224,7 @@ def profile(a) -> int:
     rec = {k: [] for k in ("cluster", "emp", "left", *FEATURES)}
     rec.update({f"p{m}": [] for m in range(len(models))})
     rec.update({f"pt{m}": [] for m in range(len(models))})
-    rec.update({"emp5": [], "grid": []})
+    rec.update({"emp5": [], "grid": [], "prev_away": []})
     for f, me, chars, dedup, lab in jobs:
         d, state, proj, hand, rounds_ = capture_ticks(f, me, dedup)
         for q, (idx, r, st) in enumerate(rounds_):
@@ -239,6 +239,12 @@ def profile(a) -> int:
                 rec[f"pt{m}"].append(np.where(leftw, pr[..., 1], pr[..., 2]).mean(1))
             rec["emp5"].append((np.where(leftw, d["left"][idx[win]], d["right"][idx[win]]) > 0).mean(1))
             rec["grid"].append((r % W == 0).astype(int))      # a decision row: round start + 5k
+            # POST-HOC (review): was away already held on any of r-5..r-1? Moving away / walking
+            # back at r is partly the RESULT of that, so the driver must be split on it.
+            past = np.clip(r[:, None] - np.arange(1, W + 1)[None, :], 0, None)
+            lp = d["x2"][idx[past]] > d["x"][idx[past]]
+            held = np.where(lp, d["left"][idx[past]], d["right"][idx[past]]) > 0
+            rec["prev_away"].append((held & (r[:, None] - np.arange(1, W + 1)[None, :] >= 0)).any(1).astype(int))
             rec["emp"].append(empirical_away(d, idx, r))
             rec["left"].append(left)
             rec["cluster"].append(np.full(len(r), f"{lab}#{q}" if dedup else lab))
@@ -360,6 +366,47 @@ def report(a) -> int:
     return 0
 
 
+def posthoc(a) -> int:
+    """POST-HOC (advisor review, not pre-registered). F7 ("moving away") and F3's walk-back bin are
+    partly what holding away produces, so: (1) the gap within "away already held on r-5..r-1" and
+    without it; (2) the share explained by the NON-circular variables alone: jump/fall/other
+    (from F3), F4 recent, F5 separation, jointly."""
+    rng = np.random.default_rng(0)
+    h = load(a.human)
+    bots = [(Path(p).stem, load(p)) for p in a.bots]
+
+    def jumpfall(x):
+        f3 = x["F3_free_action_id"]
+        return np.where(f3 == 4, 0, np.where(f3 == 5, 1, 2))           # 6-8 jump, 9 fall, other
+
+    for x in [h] + [b for _, b in bots]:
+        x["JF"] = jumpfall(x)
+        x["NC"] = x["JF"] * 100 + x["F4_recent_(r-10..r-1)"] * 10 + x["F5_separation"]
+    print("(1) Split on away ALREADY held on r-5..r-1: share of ticks / P_BC(away), and the gap")
+    for flag, lab in ((0, "not already holding away"), (1, "already holding away")):
+        line = f"  {lab:26s} H {(h['prev_away'] == flag).mean():.3f}/{h['p0'][h['prev_away'] == flag].mean():.3f}"
+        for name, b in bots:
+            mh, mb = h["prev_away"] == flag, b["prev_away"] == flag
+            hs = {k: v[mh] for k, v in h.items() if v.shape[:1] == h["emp"].shape}
+            bs_ = {k: v[mb] for k, v in b.items() if v.shape[:1] == b["emp"].shape}
+            g = hs["p0"].mean() - bs_["p0"].mean()
+            bb = boot(hs, bs_, lambda x, y: np.array([x["p0"].mean() - y["p0"].mean()]), a.boot, rng)
+            lo, hi = np.percentile(bb[:, 0], [2.5, 97.5])
+            line += f" | {name} {mb.mean():.3f}/{bs_['p0'].mean():.3f} gap {g:+.3f} [{lo:+.3f},{hi:+.3f}]"
+        print(line)
+    print("\n(2) Composition share of the whole gap (cluster 95% CI)")
+    for key, lab in (("prev_away", "already holding away (circular)"), ("JF", "jump / fall / other"),
+                     ("NC", "NON-circular joint: jump/fall x F4 recent x F5 separation")):
+        line = f"  {lab:58s}"
+        for name, b in bots:
+            g = decompose(h, b, key)
+            bb = boot(h, b, lambda x, y, k=key: decompose(x, y, k), a.boot, rng)
+            lo, hi = np.percentile(bb[:, 1] / bb[:, 0], [2.5, 97.5])
+            line += f" | {name} {g[1] / g[0]:+.2f} [{lo:+.2f},{hi:+.2f}]"
+        print(line)
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -377,8 +424,12 @@ def main(argv=None) -> int:
     r.add_argument("--human", type=Path, required=True)
     r.add_argument("--bots", type=Path, nargs="+", required=True)
     r.add_argument("--boot", type=int, default=1000)
+    q = sub.add_parser("posthoc")
+    q.add_argument("--human", type=Path, required=True)
+    q.add_argument("--bots", type=Path, nargs="+", required=True)
+    q.add_argument("--boot", type=int, default=1000)
     a = ap.parse_args(argv)
-    return profile(a) if a.cmd == "profile" else report(a)
+    return {"profile": profile, "report": report, "posthoc": posthoc}[a.cmd](a)
 
 
 if __name__ == "__main__":
