@@ -115,6 +115,25 @@ def report(name: str, acc: dict) -> dict:
     return out
 
 
+def capture_files(dirs, bank, captures, opponent: int, n: int, other: bool,
+                  rng) -> list[tuple[str, int]]:
+    """-> [(capture, the profiled side)]: eval capture dirs (Cirno = P1), then a sample of n human
+    replays against `opponent` from the bank. `rng`'s first draw picks the replays, so a fresh
+    generator with the same seed gives the same sample in every script that calls this."""
+    files: list[tuple[str, int]] = []
+    for pat in dirs:
+        for d in glob.glob(str(Path(pat).expanduser())):
+            files += [(f, int(other)) for f in glob.glob(f"{d}/out*/*/inputs.csv")]
+    if bank:
+        reps = json.loads((bank / "replays.json").read_text())
+        where = {p.split("/")[-2]: p for p in glob.glob(str(captures / "w*" / "*" / "inputs.csv.gz"))}
+        pool = [r for r in reps if r["chars"][1 - r["side"]] == opponent and r["dir"] in where]
+        for k in rng.choice(len(pool), size=min(n, len(pool)), replace=False):
+            side = pool[k]["side"]
+            files.append((where[pool[k]["dir"]], 1 - side if other else side))
+    return files
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--name", required=True)
@@ -131,17 +150,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     rng = np.random.default_rng(a.seed)
     acc: dict = defaultdict(float)
-    files: list[tuple[str, int]] = []
-    for pat in a.dirs:
-        for d in glob.glob(str(Path(pat).expanduser())):
-            files += [(f, int(a.profile_other)) for f in glob.glob(f"{d}/out*/*/inputs.csv")]
-    if a.bank:
-        reps = json.loads((a.bank / "replays.json").read_text())
-        where = {p.split("/")[-2]: p for p in glob.glob(str(a.captures / "w*" / "*" / "inputs.csv.gz"))}
-        pool = [r for r in reps if r["chars"][1 - r["side"]] == a.opponent and r["dir"] in where]
-        for k in rng.choice(len(pool), size=min(a.n, len(pool)), replace=False):
-            side = pool[k]["side"]
-            files.append((where[pool[k]["dir"]], 1 - side if a.profile_other else side))
+    files = capture_files(a.dirs, a.bank, a.captures, a.opponent, a.n, a.profile_other, rng)
     for f, me in files:
         tally(read(f, me), acc, rng)
     out = report(a.name, acc)
