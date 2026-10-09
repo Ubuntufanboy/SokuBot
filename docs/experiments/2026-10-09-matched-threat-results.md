@@ -113,9 +113,12 @@ on the same COM:
   61-77% of bc-all's excess, at hazard 0.22-0.29.
 * The hazard per threatened tick is unchanged. This is what the explanation predicted, now seen in
   the data, not argued after the fact.
-* It also shows that in its OWN threatened states the coupled BC holds away on only about 16-20% of
-  chunks, while on HUMAN threatened states its P(away) is 0.63 (contact decomposition, stage C). The
-  10-07 diagnosis found the same: P(back) near COM bullets 0.31 against 0.42 on human states.
+* It also suggested the policy guards less in its OWN threatened states.
+  * CORRECTED 10-09: the "about 16-20% of chunks" first written here was the share of 5-tick
+    windows held away throughout, not P(away). A window usually spans two decision chunks, so under
+    coupling a full hold needs two draws, about p^2.
+  * Measured directly (guard shift, 2026-10-09): P(away) is 0.35-0.39 on its own threatened states
+    against 0.61 on human ones.
 
 ## Reading
 
@@ -128,9 +131,9 @@ on the same COM:
    * A held guard works mechanically in the bots' states (turtle 0%, oracle 1.3%).
 3. **Two layers, both visible in the data:**
    * Per-tick independence turns the bot's guard probability into half-holds.
-   * Underneath, that probability is LOW in the bot's own threatened states. The BC was calibrated
-     on human states (0.63), but in its own threatened states it holds away on about 16-20% of
-     coupled chunks.
+   * Underneath, that probability is LOW in the bot's own threatened states: 0.35-0.39 against
+     0.61 on human ones (guard shift, measured directly; the first version here said 16-20%,
+     which was a window-hold share, not P(away)).
    * Coupling alone therefore converts half-holds into non-guards. That is why the flicker test
      was null.
 4. **Why is the BC's guard probability low in its own states?** The threat's severity explains

@@ -138,3 +138,10 @@ bank's and the DLL's rule), the rebuilt policy reproduces the bot's play:
 **The primary measure is UNCHANGED:** P_BC at every threatened free tick, the same for H and B.
 * Its P is not biased by the off-grid rows: grid 0.297 against all 0.301 in the dry run.
 * The gap on decision-grid rows only is printed as a sensitivity.
+
+## Correction to the premise text (2026-10-09, after the results)
+
+"held a guard through only about 16-20% of threatened chunks" above was the share of 5-tick windows
+held away throughout, not P(away). A window usually spans two decision chunks, so under coupling a
+full hold needs two draws (about p^2). The measured P(away) on the bot's own states is 0.35-0.39.
+The premise test (gap >= 0.15) is unaffected.
