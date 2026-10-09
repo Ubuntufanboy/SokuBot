@@ -104,46 +104,93 @@ effect slightly larger than on the ground; course still does nothing.
 On its own states the bullets move P(away) a little more: 0.02-0.05 on the ground, 0.07-0.09 in the
 air. Whether they are on course still barely matters (<= 0.02).
 
-## Reading
+## Post-hoc (advisor review, NOT pre-registered): what carries the threatened-calm difference?
 
-1. **By the pre-registered rule, COPYCAT.**
-   * On human states, with Cirno held at rest, removing every bullet and the live hitbox lowers
-     P(away) by 0.036 of a 0.296 threatened-calm difference.
-   * The on-course test is null: the policy does not use where the bullets are going.
-   * The real-still-tick corroboration agrees.
-2. **The policy's good guarding on human states is carried mainly by:**
-   * Cirno's own motion: walking back gives 0.92, threat or not;
-   * and by other context, about 0.2, that is not the bullets and is not yet identified.
-   The bullets themselves contribute almost nothing.
-3. **What this replaces.** The guard-shift reading was "the bot reaches states where the policy
-   guards less". The more specific statement now:
-   * the policy guards mostly when Cirno is ALREADY retreating;
-   * the bot rarely retreats, so it rarely guards;
-   * the incoming bullets barely enter the decision.
+**G decomposed** (human ground ticks; at-rest values from both groups):
 
-   This is causal confusion (copycat), as the pre-registration says for this outcome.
-4. **It fits earlier results:**
-   * guard severity (F9) explained none of the guard shift;
-   * Part 0 shows no missing guard STARTS on human states. Under copycat, starts on human states
-     are rare for both, so the deficit only appears closed-loop.
+| part of G = 0.296 | amount | share |
+|---|---|---|
+| Cirno's own motion: G minus the at-rest gap (0.391 - 0.157 = 0.234) | 0.062 | ~21% |
+| the bullets and the live hitbox, at rest (R_a) | 0.036 | ~12% |
+| **residual:** at rest with no threat inputs, threatened minus calm (0.355 - 0.156) | 0.199 | ~67% |
+
+So motion sets the LEVEL (walking back gives 0.92, threat or not), but it carries only about a fifth
+of what separates threatened from calm.
+
+**The residual split** (re-run as `v2/`, code 631f120; the primary report reproduced exactly).
+"Residual" is P(M+Ta) on threatened ticks minus calm ticks' P(M+Ta) at the same separation mix, with
+a cluster 95% CI.
+
+| humans, threatened ground subset | n | share | E0 | M+Ta | residual |
+|---|---|---|---|---|---|
+| all | 2,372 | 1.00 | 0.629 | 0.355 | +0.188 [+0.140, +0.237] |
+| projectile-only threat | 1,394 | 0.59 | 0.620 | 0.374 | **+0.217 [+0.137, +0.291]** |
+| melee-only threat | 934 | 0.39 | 0.649 | 0.334 | +0.151 [+0.111, +0.192] |
+| opponent attack/skill/spell | 1,614 | 0.68 | 0.643 | 0.359 | +0.185 |
+| opponent dash | 607 | 0.26 | 0.633 | 0.362 | +0.210 |
+| opponent free | 118 | 0.05 | 0.571 | 0.345 | +0.188 |
+| **hitstun/blockstun in the window** | 658 | 0.28 | 0.812 | 0.522 | **+0.341 [+0.245, +0.433]** |
+| no stun in the window | 1,714 | 0.72 | 0.559 | 0.292 | +0.129 [+0.080, +0.182] |
+| separation < 0.1 | 283 | 0.12 | 0.703 | 0.509 | +0.307 |
+| separation 0.1-0.2 | 791 | 0.33 | 0.747 | 0.447 | +0.232 |
+| separation 0.2-0.4 | 949 | 0.40 | 0.638 | 0.312 | +0.172 |
+| separation >= 0.4 | 349 | 0.15 | 0.280 | 0.139 | +0.037 [+0.004, +0.071] |
+| projectile-only, no stun, opponent not attacking | 510 | 0.22 | 0.497 | 0.267 | +0.123 [+0.027, +0.209] |
+
+* **NOT the opponent's attack state.** The residual is the same whether the opponent is attacking,
+  dashing or free. It is also not melee-specific: projectile-only carries it fully. The alternative
+  headline "reads melee startups, blind to projectiles" is NOT supported.
+* **About half goes with recent hitstun or blockstun in the window**: Cirno in a pressure sequence,
+  the guard-shift "continuation" again. That is another copy-type cue: what she was just doing.
+* **The rest grows with closeness**, beyond what calm states at the same range get. It is not
+  identified further. In the cleanest subset (projectile-only, no stun, opponent not attacking),
+  +0.12 remains.
+* **Bot states show the same pattern, smaller.** BC vs COM's threatened ground ticks are 65% at
+  separation >= 0.4. There E0 is 0.18 and the residual 0.05: at range, nothing the policy uses
+  signals the threat.
+
+## Reading (revised after the post-hoc)
+
+1. **High confidence: the policy barely uses the bullets.**
+   * Removing every opponent object and the live hitbox moves P(away) by 0.01 with motion intact
+     and 0.04 at rest, against a 0.30 threatened-calm difference. On bot states it is 0.02-0.05, and
+     0.05-0.09 in the air.
+   * Whether a bullet is on course does not enter at all, anywhere.
+   * This is the user's observation ("projectiles have hitboxes that move towards Cirno yet it
+     still refuses to block"), now measured inside the policy.
+2. **The pre-registered call stands: COPYCAT, R_a < 0.25 G.** The meaning written for it ("carried
+   by her motion") is only PARTLY right:
+   * her own motion sets the level, and is a real shortcut (walking back 0.92, threat or not);
+   * it carries only about 1/5 of the threatened-calm difference.
+3. **Moderate confidence: what the policy guards from instead.**
+   * its own motion;
+   * having just been hit or blocking (continuation through pressure);
+   * being close to the opponent.
+
+   None of these is the projectile. All are present in human trajectories (humans retreat, block
+   in sequences, fight close) and largely absent in the bot's (it fights at range, rarely retreats).
+   That accounts for the guard shift without the policy ever reading a bullet.
+4. **Part 0 did NOT show the pre-registered copycat signature.** The policy predicts MORE guard
+   starts than humans made, not fewer. That is not counted as support.
 5. **Caveats:**
-   * The primary is ground states only.
-   * One policy, BC s0. PPO matched it in the guard shift but was not tested here.
-   * The edits are synthetic (a frozen history), though the 75 real still ticks agree.
-   * The unexplained ~0.2 could include a legitimate threat cue (the opponent's attack state). If
-     it does, "never learned to start a guard from the threat" should read "never learned it from
-     the BULLETS".
+   * the primary is ground only;
+   * one policy (BC s0);
+   * synthetic histories, though the real still ticks agree;
+   * part of the closeness effect is unidentified;
+   * the post-hoc split is descriptive.
 
 ## Next (proposed, not run)
 
-* **Identify the ~0.2 residual** (login node, minutes). Split the same edits by the opponent's
-  action class at r and by blockstun in the history window. Alternatively, edit those parts of the
-  window too (blockstun history removed; the opponent's state taken from a calm tick).
-* **Does a policy WITH the threat block read it?**
-  * The same check on the threat-v1 BC fine-tune and on PPO threat@50M.
-  * If they ignore the bullets too, explicit threat features do not break the shortcut.
-* **The fix direction this points to** (own pre-registration): a guard signal tied to the bullets
-  themselves. Options:
-  * train with Cirno's own motion history masked or dropped out (the standard copycat remedy);
-  * a threat-conditioned teacher (the oracle's rule) relabelling guard decisions;
-  * a reward for guarding under on-course threats.
+* **Do policies WITH the threat block read it?**
+  * Run the same script on the threat-v1 BC fine-tune and PPO threat@50M. `extra_torch` rebuilds
+    the threat block from the edited arrays, so it works unchanged. Login node, minutes.
+  * If they ignore the bullets too, explicit threat features are not the bottleneck; the training
+    signal is.
+* **The fix has to make the bullets MATTER, not just remove the shortcuts.**
+  * Masking Cirno's motion history alone could strip the guarding she has without adding any
+    bullet reading.
+  * Candidates (own pre-registration):
+    * a threat-conditioned guard target from the oracle's rule (on-course bullet -> hold away);
+    * a reward for guarding under on-course threats;
+    * training data where bullets, not posture, predict the guard. For example, relabelling or
+      reweighting human ticks where a threat arrives while Cirno is not already retreating.
