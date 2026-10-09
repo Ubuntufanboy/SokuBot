@@ -113,7 +113,7 @@ def rounds(d: dict) -> np.ndarray:
     return np.r_[0, np.cumsum(bf[1:] < bf[:-1])]
 
 
-def contacts(d: dict, idx: np.ndarray) -> dict:
+def contacts(d: dict, idx: np.ndarray, lead: int = LEAD) -> dict:
     """The contacts of one round (`idx`: its rows, in order) -> per contact: its row `t` (an index
     into `idx`), category, Cirno's state at r = t - LEAD, outcome (1 = block), kind, whether away
     was held at t - 1, whether she was free at t - 1, and the category on all capture slots."""
@@ -122,8 +122,8 @@ def contacts(d: dict, idx: np.ndarray) -> dict:
     cls, cls2 = action_class(d["a"][idx]), action_class(d["a2"][idx])
     stun = (cls == HIT) | (cls == BLK)
     t = np.flatnonzero(stun[1:] & ~stun[:-1] & alive[:-1]) + 1
-    t = t[t >= LEAD]
-    r = t - LEAD
+    t = t[t >= lead]
+    r = t - lead
     vis = threat(d, idx[r], POLICY_SLOTS) | (d["hb2"][idx[r]] > 0)
     vis_all = threat(d, idx[r], d["K"]) | (d["hb2"][idx[r]] > 0)
     att = ATTACK[cls2[r]]
@@ -140,9 +140,9 @@ def contacts(d: dict, idx: np.ndarray) -> dict:
             "free_before": cls[t - 1] == FREE}
 
 
-def tally_round(d: dict, idx: np.ndarray) -> dict:
+def tally_round(d: dict, idx: np.ndarray, lead: int = LEAD) -> dict:
     """Counts for one round (`idx`: its rows, in order)."""
-    c = contacts(d, idx)
+    c = contacts(d, idx, lead)
     cat, st, out = c["cat"], c["st"], c["out"]
     counts = np.zeros((3, 3, 2), int)
     np.add.at(counts, (cat, st, out), 1)
@@ -170,9 +170,9 @@ def profile(a) -> int:
         rid = rounds(d)
         for q in np.unique(rid):
             idx = np.flatnonzero(rid == q)
-            if len(idx) > LEAD + 1:
-                recs.append({"file": k, **tally_round(d, idx)})
-    out = {"name": a.name, "files": len(files), "rounds": recs}
+            if len(idx) > a.lead + 1:
+                recs.append({"file": k, **tally_round(d, idx, a.lead)})
+    out = {"name": a.name, "files": len(files), "lead": a.lead, "rounds": recs}
     a.json.write_text(json.dumps(out))
     tot = summarise(pack(recs))
     print(f"{a.name}: {len(files)} files, {len(recs)} rounds, {tot['minutes']:.1f} fight-min | "
@@ -209,6 +209,18 @@ def block_frac(s: dict) -> np.ndarray:
     return n[:, 1] / np.maximum(n.sum(1), 1)
 
 
+def block_frac_s(s: dict) -> np.ndarray:
+    """Block fraction per category with a +0.5 / +1 pseudo-count (amendment 1): never 0 or 1."""
+    n = s["n"].sum(1)
+    return (n[:, 1] + 0.5) / (n.sum(1) + 1.0)
+
+
+def ratio_q(hum: dict, bot: dict) -> np.ndarray:
+    """[R_visible, R_hidden, Q = R_visible / R_hidden]; R_c = bot / human block fraction."""
+    r = block_frac_s(bot) / block_frac_s(hum)
+    return np.array([r[0], r[1], r[0] / r[1]])
+
+
 def boot(hum: dict, bot: dict, fn, B: int, rng) -> tuple[np.ndarray, np.ndarray]:
     """Round-cluster bootstrap of fn(summary(human), summary(bot)) -> (2.5%, 97.5%)."""
     nh, nb = len(hum["ticks"]), len(bot["ticks"])
@@ -228,7 +240,7 @@ def verdict(a) -> int:
     print(f"human: {hs['minutes']:.1f} fight-min, {len(H['rounds'])} rounds; bots: " + ", ".join(
         f"{g['name']} {summarise(g['p'])['minutes']:.1f} min / {len(g['rounds'])} rounds" for g in groups))
     hdr = " | ".join(f"{c:>9s}" for c in CATS)
-    print("\nHITS per fight-minute by category (what existed 5 ticks before contact)")
+    print(f"\nHITS per fight-minute by category (what existed {H.get('lead', LEAD)} ticks before contact)")
     print(f"{'group':22s} | {hdr} | total | blocks/min")
     for name, s in [("human", hs)] + [(g["name"], summarise(g["p"])) for g in groups]:
         hc = s["hits"].sum(1)
@@ -278,22 +290,51 @@ def verdict(a) -> int:
               f"{s['trig_both'] / max(s['trig_all'], 1):.3f} of {s['trig_all']} sampled ticks; "
               f"contacts whose category changes with all slots: {s['cat_changed']}")
 
+    lead = H.get("lead", LEAD)
+    print(f"\nBLOCK RATIO (amendment 1): R_c = bot / human block fraction (+0.5/+1 pseudo-count), "
+          f"Q = R_visible / R_hidden, round-cluster 95% CI; LEAD = {lead}")
+    print(f"  {'human':22s} | " + " | ".join(
+        f"{c} {int(hs['n'].sum(1)[i, 1])}/{int(hs['n'].sum(1)[i].sum())} blocked"
+        for i, c in enumerate(CATS)))
+    calls = []
+    for g in groups:
+        s = summarise(g["p"])
+        rv, rh, q = ratio_q(hs, s)
+        lo, hi = boot(H["p"], g["p"], ratio_q, a.boot, rng)
+        if lo[2] < 1.25 and hi[2] > 2.0:
+            call = "INCONCLUSIVE"
+        elif rv >= 0.5 and q >= 2.0:
+            call = "SUPPORTED"
+        elif q <= 1.25:
+            call = "REFUTED"
+        else:
+            call = "PARTIAL"
+        calls.append(call)
+        n = s["n"].sum(1)
+        print(f"  {g['name']:22s} | " + " | ".join(f"{c} {int(n[i, 1])}/{int(n[i].sum())} blocked"
+                                                    for i, c in enumerate(CATS))
+              + f" | R_vis {rv:.3f} [{lo[0]:.3f},{hi[0]:.3f}] R_hid {rh:.3f} [{lo[1]:.3f},{hi[1]:.3f}]"
+              f" Q {q:.2f} [{lo[2]:.2f},{hi[2]:.2f}] -> {call}")
+
     vote = lambda cond: int(np.sum(cond))
     hid, vis, uns = sh_all[:, 1], sh_all[:, 0], sh_all[:, 2]
     gap_hidden = hbf[1] - pooled_bf[1]
     print("\nREADING (pre-registered; each rule needs >= 3 of 4 bot groups)")
+    tally = {c: calls.count(c) for c in ("SUPPORTED", "REFUTED", "INCONCLUSIVE", "PARTIAL")}
+    h1a = next((c for c in ("SUPPORTED", "REFUTED", "INCONCLUSIVE") if tally[c] >= 3), "PARTIAL")
+    print(f"  H1 hidden identity (amendment 1, block ratio): {h1a}  [per group {calls}]")
     if vote(hid < 0.25) >= 3:
         h1 = "REFUTED as the main cause (hidden share < 0.25)"
     elif vote(hid >= 0.40) >= 3 and gap_hidden >= 0.10:
         h1 = "SUPPORTED as a main cause (hidden share >= 0.40, humans block hidden contacts more)"
     else:
         h1 = "PARTIAL"
-    print(f"  H1 hidden identity: {h1}  [hidden shares {np.round(hid, 2).tolist()}, "
-          f"human - bot block fraction on hidden contacts {gap_hidden:+.3f}]")
+    print(f"  H1 (ORIGINAL rule 1/2, superseded: hidden is the base category): {h1}  [hidden shares "
+          f"{np.round(hid, 2).tolist()}, human - bot block fraction on hidden {gap_hidden:+.3f}]")
     print(f"  H2 present information unused: {'MATERIAL' if vote(vis >= 0.30) >= 3 else 'not material'}"
           f"  [visible shares {np.round(vis, 2).tolist()}]")
-    print(f"  H3 unseeable: {'MATERIAL' if vote(uns >= 0.30) >= 3 else 'not material'}"
-          f"  [unseeable shares {np.round(uns, 2).tolist()}]")
+    print(f"  H3 unseeable (descriptive only; untestable at LEAD 5): unseeable shares "
+          f"{np.round(uns, 2).tolist()}")
     return 0
 
 
@@ -308,6 +349,7 @@ def main(argv=None) -> int:
     p.add_argument("--opponent", type=int, default=7)
     p.add_argument("--n", type=int, default=300)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--lead", type=int, default=LEAD, help="ticks before contact the category is read")
     p.add_argument("--json", type=Path, required=True)
     v = sub.add_parser("verdict")
     v.add_argument("--human", type=Path, required=True)

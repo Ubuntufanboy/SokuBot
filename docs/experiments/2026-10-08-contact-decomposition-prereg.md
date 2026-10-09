@@ -139,3 +139,65 @@ Run only if stage A does not refute H1 (rule 2 or 3).
 
 A BC retrain with action ids, which is the causal test. It runs only if A or C point to H1, and
 gets its own pre-registration.
+
+## Amendment 1 (2026-10-08, after the dry runs, before any measurement run)
+
+**What the dry runs showed.** Neither touched the measured data: 5 human replays drawn with seed 99,
+the neutral agent's capture, and 5 TRAINING replays for stage C.
+* Of 82 human contacts with Cirno free, 72 were hidden, 10 visible and 0 unseeable. Almost every
+  attack is already under way 5 ticks before it lands, with no hitbox yet.
+* So "hidden" is simply where most contacts fall, for everyone.
+* A bot that blocks nothing would put about 80% of its excess there. It would pass rule 2 by
+  construction, and rule 5 (H3) can never fire at a 5-tick lead.
+
+The checks passed:
+* human blocks with away held at t - 1: 0.972;
+* unknown kind: 0.058;
+* the bullet trigger on the 8 policy slots agrees with all 24 slots on 0.989 of ticks, so bullets
+  ARE in the observation.
+
+**Stage A, amended.** The original rules stay printed, labelled "original".
+* **The H1 test is the RATIO** R_c = bot block fraction / human block fraction per category.
+  * Fractions use a +0.5 / +1 pseudo-count.
+  * Q = R_visible / R_hidden, with a round-cluster bootstrap CI.
+  * Under H1 the bot recovers human blocking where it can see the threat, and not where it
+    cannot.
+* **Per group:**
+  * H1 supported if R_visible >= 0.5 and Q >= 2;
+  * H1 refuted if Q <= 1.25;
+  * inconclusive if Q's CI spans both 1.25 and 2;
+  * partial otherwise.
+* **The verdict needs >= 3 of 4 groups.**
+* **Counts:** every category and group prints its n contacts and n blocks.
+* **H2 materiality stays:** the visible share of the excess >= 0.30.
+* **H3** is not testable at LEAD = 5. A LEAD = 10 run (about human reaction time) is reported
+  descriptively.
+
+**Stage C, amended: the primary H1 test.** The contact-conditioned table is biased. Whether a
+contact happens depends on the human's own input: a dodge, jump or graze removes the case. So it
+is kept as descriptive only.
+
+The test uses decisions d with Cirno free, from held-out replays. Subsets are defined at d from the
+OPPONENT's side only, whether or not a contact follows. "Within reach" means 2-D separation <= 0.3
+stage widths.
+* **visible:** a top-8 bullet threat, or a live opponent hitbox within reach. The calibration
+  check.
+* **startup:** within reach, the opponent is in an attack, skill or spell, with no hitbox yet in
+  this action and no visible threat. H1's case.
+* **decoy:** within reach, the opponent started a non-attack free-class action (walk, jump, stand)
+  within the last 5 ticks, with no threat. The BC cannot tell this from a startup either.
+* **quiet:** the opponent is free-class for more than 5 ticks, with no threat. A 20% sample.
+
+**The measure:** over the 5 chunk ticks, the human's actual hold-away against the BC's P(away),
+on the same tick. Gap = human minus BC, with a replay-cluster bootstrap CI.
+
+**Reading** (both seeds, all opponents; Yuyuko reported alone):
+* **H1 supported:** gap_startup >= 0.05 with CI lower bound > 0, AND gap_decoy with CI upper
+  bound < 0. Humans guard on the identity that the BC averages over.
+* **H1 refuted:** gap_startup's CI upper bound < 0.03. Humans guard no more in startups than the
+  BC already predicts from its observation.
+* **Inconclusive:** any of these CIs is wider than 0.10.
+* **Partial:** otherwise.
+* **Calibration:**
+  * |gap_visible| < 0.05 and |gap_quiet| < 0.03: the BC uses the information it has.
+  * gap_visible >= 0.05: the BC under-guards visible threats, which is H2 at the BC level.
