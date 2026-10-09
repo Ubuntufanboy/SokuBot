@@ -82,3 +82,22 @@ def test_verdict_runs(tmp_path, capsys):
     b.write_text(json.dumps({"name": "bot", "rounds": [rec, rec, rec]}))
     assert cd.main(["verdict", "--human", str(h), "--bots", str(b), "--boot", "20"]) == 0
     assert "READING" in capsys.readouterr().out
+
+
+def test_exposure_split_is_exact(tmp_path, capsys):
+    f, _, _ = capture(tmp_path)
+    d = cd.read(str(f), 0)
+    rec = cd.tally_round(d, np.arange(len(d["bf"])))
+    assert sum(rec["time_st"]) == rec["ticks"]
+    assert rec["exposure"][0] > 0                       # the live hitbox at 44..51 while Cirno is free
+    h = cd.summarise(cd.pack([rec]))
+    b = cd.summarise(cd.pack([rec, rec]))
+    b["hits"] = b["hits"] * 3                           # 3x the hits at the same exposure: all conversion
+    sp = cd.exposure_split(h, b)
+    assert np.allclose(sp[0], [np.log(3), 0, np.log(3)])
+    import json
+    hp, bp = tmp_path / "h.json", tmp_path / "b.json"
+    hp.write_text(json.dumps({"name": "human", "rounds": [rec, rec]}))
+    bp.write_text(json.dumps({"name": "bot", "rounds": [rec, rec, rec]}))
+    assert cd.main(["exposure", "--human", str(hp), "--bots", str(bp), "--boot", "10"]) == 0
+    assert "SPLIT" in capsys.readouterr().out

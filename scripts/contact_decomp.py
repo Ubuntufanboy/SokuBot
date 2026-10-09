@@ -154,7 +154,16 @@ def tally_round(d: dict, idx: np.ndarray, lead: int = LEAD) -> dict:
     # also fire on the policy's 8?
     f = np.flatnonzero(c["alive"])[::5]
     t_all, t_8 = threat(d, idx[f], d["K"]), threat(d, idx[f], POLICY_SLOTS)
+    # Post-hoc (2026-10-08 review, not pre-registered): fight time by Cirno's state, and EXPOSURE,
+    # the fight time with a visible threat (the category's own test, on every tick) by state.
+    alive = c["alive"]
+    st_all = np.where(c["cls"] == FREE, 0, np.where(COMMIT[c["cls"]], 1, 2))
+    a = np.flatnonzero(alive)
+    vis_t = threat(d, idx[a], POLICY_SLOTS) | (d["hb2"][idx[a]] > 0)
+    time_st = np.bincount(st_all[a], minlength=3)
+    expo = np.bincount(st_all[a][vis_t], minlength=3)
     return {"ticks": int(c["alive"].sum()), "counts": counts.tolist(), "kinds": kinds.tolist(),
+            "time_st": time_st.tolist(), "exposure": expo.tolist(),
             "held": held.tolist(), "cat_changed_by_slots": int((c["cat"] != c["cat_all"]).sum()),
             "trig_all": int(t_all.sum()), "trig_both": int((t_all & t_8).sum())}
 
@@ -185,7 +194,9 @@ def pack(recs: list[dict]) -> dict:
     g = lambda k, shape: (np.array([r[k] for r in recs]) if recs else np.zeros((0, *shape)))
     return {"ticks": g("ticks", ()), "counts": g("counts", (3, 3, 2)), "kinds": g("kinds", (4, 2)),
             "held": g("held", (3, 3, 2)), "cat_changed": g("cat_changed_by_slots", ()),
-            "trig_all": g("trig_all", ()), "trig_both": g("trig_both", ())}
+            "trig_all": g("trig_all", ()), "trig_both": g("trig_both", ()),
+            **({"time_st": g("time_st", (3,)), "exposure": g("exposure", (3,))}
+               if recs and "time_st" in recs[0] else {})}
 
 
 def summarise(p: dict, ix: np.ndarray | None = None) -> dict:
@@ -195,7 +206,9 @@ def summarise(p: dict, ix: np.ndarray | None = None) -> dict:
     m = q["ticks"].sum() / 3600.0
     return {"minutes": m, "hits": c[..., 0] / m, "blocks": c[..., 1] / m, "n": c, "kinds": k / m,
             "kind_n": k, "held": q["held"].sum(0), "cat_changed": int(q["cat_changed"].sum()),
-            "trig_all": int(q["trig_all"].sum()), "trig_both": int(q["trig_both"].sum())}
+            "trig_all": int(q["trig_all"].sum()), "trig_both": int(q["trig_both"].sum()),
+            **({"time_st": q["time_st"].sum(0) / 3600.0, "exposure": q["exposure"].sum(0) / 3600.0}
+               if "time_st" in q else {})}
 
 
 def shares(hum: dict, bot: dict) -> np.ndarray:
@@ -338,6 +351,57 @@ def verdict(a) -> int:
     return 0
 
 
+def exposure_split(hum: dict, bot: dict) -> np.ndarray:
+    """log(bot / human) of visible hits per fight-minute, per state, split exactly into
+    log exposure ratio + log conversion ratio: [state, (total, exposure, conversion)]."""
+    out = np.zeros((3, 3))
+    for k in range(3):
+        # rate (visible hits per fight-minute) = exposure share x conversion (hits per exposure-minute)
+        eh, eb = hum["exposure"][k] / hum["minutes"], bot["exposure"][k] / bot["minutes"]
+        ch, cb = hum["hits"][0, k] / max(eh, 1e-9), bot["hits"][0, k] / max(eb, 1e-9)
+        out[k] = [np.log(bot["hits"][0, k] / hum["hits"][0, k]), np.log(eb / eh), np.log(cb / ch)]
+    return out
+
+
+def exposure(a) -> int:
+    """POST-HOC (advisor review 2026-10-08, not pre-registered): time and hit hazard by Cirno's
+    state, and the visible-threat hits split into exposure (fight time with a visible threat) and
+    conversion (visible hits per minute of it)."""
+    rng = np.random.default_rng(0)
+    H = json.loads(a.human.read_text())
+    H["p"] = pack(H["rounds"])
+    hs = summarise(H["p"])
+    groups = [json.loads(p.read_text()) for p in a.bots]
+    rows = [("human", hs, H["p"])]
+    for g in groups:
+        g["p"] = pack(g["rounds"])
+        rows.append((g["name"], summarise(g["p"]), g["p"]))
+    print("TIME SHARE of fight time [free / committed / other], and HITS per minute IN that state "
+          "(all categories)")
+    for name, s, _ in rows:
+        sh = s["time_st"] / s["time_st"].sum()
+        hz = s["hits"].sum(0) / np.maximum(s["time_st"], 1e-9)
+        print(f"  {name:22s} | time " + "/".join(f"{v:.3f}" for v in sh)
+              + " | hits per state-minute " + "/".join(f"{v:5.2f}" for v in hz))
+    print("\nVISIBLE-threat EXPOSURE (share of fight time with a visible threat, per state) and "
+          "CONVERSION (visible-category hits per minute of exposure, per state)")
+    for name, s, _ in rows:
+        ex = s["exposure"] / s["minutes"]
+        cv = s["hits"][0] / np.maximum(ex, 1e-9)                    # hits per exposure-minute
+        print(f"  {name:22s} | exposure " + "/".join(f"{v:.3f}" for v in ex)
+              + f" (all {ex.sum():.3f}) | conversion " + "/".join(f"{v:5.2f}" for v in cv))
+    print("\nSPLIT of log(bot/human visible hits per fight-minute) = log exposure ratio + log "
+          "conversion ratio, per state (round-cluster 95% CI)")
+    for name, s, p in rows[1:]:
+        sp = exposure_split(hs, s)
+        lo, hi = boot(H["p"], p, exposure_split, a.boot, rng)
+        print(f"  {name:22s} | " + " | ".join(
+            f"{st}: total {sp[k, 0]:+.2f} = exposure {sp[k, 1]:+.2f} [{lo[k, 1]:+.2f},{hi[k, 1]:+.2f}]"
+            f" + conversion {sp[k, 2]:+.2f} [{lo[k, 2]:+.2f},{hi[k, 2]:+.2f}]"
+            for k, st in enumerate(STATES)))
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -355,8 +419,12 @@ def main(argv=None) -> int:
     v.add_argument("--human", type=Path, required=True)
     v.add_argument("--bots", type=Path, nargs="+", required=True)
     v.add_argument("--boot", type=int, default=2000)
+    e = sub.add_parser("exposure", help="post-hoc: time, hazard, exposure x conversion by state")
+    e.add_argument("--human", type=Path, required=True)
+    e.add_argument("--bots", type=Path, nargs="+", required=True)
+    e.add_argument("--boot", type=int, default=1000)
     a = ap.parse_args(argv)
-    return profile(a) if a.cmd == "profile" else verdict(a)
+    return {"profile": profile, "verdict": verdict, "exposure": exposure}[a.cmd](a)
 
 
 if __name__ == "__main__":
