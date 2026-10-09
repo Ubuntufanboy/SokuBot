@@ -131,6 +131,55 @@ def empirical_away(d: dict, idx: np.ndarray, r: np.ndarray) -> np.ndarray:
     return np.where(nv > 0, (away & valid).sum(1) / np.maximum(nv, 1), np.nan)
 
 
+def lr_probs(model, state, proj, hand, chars, side: int, rows: np.ndarray) -> np.ndarray:
+    """One model's left/right probabilities [B, ticks, 3] (none, left, right) for window rows [B, H]."""
+    return _lr(model, state, proj, hand, chars, side, rows)
+
+
+def _lr(model, state, proj, hand, chars, side, rows):
+    pol, obs, H = model
+    B = len(rows)
+    S = torch.from_numpy(state[rows].astype(np.float32))
+    P = torch.from_numpy(proj[rows].astype(np.float32))
+    hd = torch.from_numpy(hand[rows].reshape(B * H, 2, -1).astype(np.float32))
+    sd = torch.full((B,), side, dtype=torch.long)
+    ch = torch.tensor([chars] * (B * H))
+    extra = extra_torch(obs.spec, hd, ch, sd.repeat_interleave(H, 0),
+                        S.reshape(B * H, *S.shape[2:]), P.reshape(B * H, *P.shape[2:]))
+    with torch.no_grad():
+        z = obs(S, P, sd, extra.reshape(B, H, -1))
+        lr, _, _ = pol.logits(z, sd)
+        return torch.softmax(lr, -1).numpy()
+
+
+def window_rows(idx: np.ndarray, local: np.ndarray, H: int) -> np.ndarray:
+    """Capture rows [B, H] of the history window at round-local ticks `local`."""
+    return np.maximum(idx[local][:, None] - W * np.arange(H - 1, -1, -1)[None, :], idx[0])
+
+
+def lag_matched(model, d, state, proj, hand, chars, side, idx, r, H) -> np.ndarray:
+    """AMENDMENT 1: the predicted away over the same valid ticks as `empirical_away`, each tick u
+    taking the mean over the 5 decisions that could have set it (rows u-1..u-5, at chunk tick
+    u - d - 1). The DLL decides every 5th FIGHT tick from the round's first, and the capture does
+    not mark that phase, so all five are averaged."""
+    n = len(idx)
+    D = np.unique(np.clip(r[:, None] + np.arange(-4, 5)[None, :], 0, n - 1))
+    pr = np.zeros((n, W, 3))
+    pr[D] = _lr(model, state, proj, hand, chars, side, window_rows(idx, D, H))
+    win = r[:, None] + 1 + np.arange(W)[None, :]                         # u, [m, 5]
+    left = d["x2"][idx[win]] > d["x"][idx[win]]
+    acc = np.zeros(win.shape)
+    for j in range(1, W + 1):
+        dd = np.maximum(win - j, 0)
+        k = np.minimum(win - dd - 1, W - 1)
+        acc += np.where(left, pr[dd, k, 1], pr[dd, k, 2])
+    pu = acc / W
+    wc = cd.action_class(d["a"][idx[win]])
+    valid = np.cumprod(~((wc == cd.HIT) | (wc == cd.BLK)), axis=1).astype(bool)
+    nv = valid.sum(1)
+    return np.where(nv > 0, (pu * valid).sum(1) / np.maximum(nv, 1), np.nan)
+
+
 def p_away(models: list, state, proj, hand, chars, side: int, rows: np.ndarray,
            left: np.ndarray) -> list[np.ndarray]:
     """Each model's P(away) averaged over the chunk, for window rows [B, H]."""
@@ -174,15 +223,17 @@ def profile(a) -> int:
         jobs.append((f, 0, (CIRNO, YUYUKO), True, f))
     rec = {k: [] for k in ("cluster", "emp", "left", *FEATURES)}
     rec.update({f"p{m}": [] for m in range(len(models))})
+    rec.update({f"lag{m}": [] for m in range(len(models))})
     for f, me, chars, dedup, lab in jobs:
         d, state, proj, hand, rounds_ = capture_ticks(f, me, dedup)
         for q, (idx, r, st) in enumerate(rounds_):
-            a0 = idx[0]
-            rows = np.maximum(idx[r][:, None] - W * np.arange(H - 1, -1, -1)[None, :], a0)   # [B, H]
+            rows = window_rows(idx, r, H)                                    # [B, H]
             left = d["x2"][idx[r]] > d["x"][idx[r]]
             ps = p_away(models, state, proj, hand, chars, me, rows, left)
             for m, p in enumerate(ps):
                 rec[f"p{m}"].append(p)
+                rec[f"lag{m}"].append(lag_matched(models[m], d, state, proj, hand, chars, me, idx, r,
+                                                  models[m][2]))
             rec["emp"].append(empirical_away(d, idx, r))
             rec["left"].append(left)
             rec["cluster"].append(np.full(len(r), f"{lab}#{q}" if dedup else lab))
@@ -240,7 +291,10 @@ def report(a) -> int:
         e = np.nanmean(x["emp"])
         line = f"  {name:12s} n {len(x['emp']):6d} empirical away {e:.3f} | " + " | ".join(
             f"P[{Path(str(c)).name}] {x[f'p{m}'].mean():.3f}" for m, c in enumerate(x["ckpts"]))
-        print(line + f" | P_BC - empirical {x['p0'].mean() - e:+.3f}")
+        lag = " | ".join(f"lag-matched[{Path(str(c)).name}] {np.nanmean(x[f'lag{m}']):.3f} "
+                         f"({np.nanmean(x[f'lag{m}']) - e:+.3f})" for m, c in enumerate(x["ckpts"]))
+        print(line + f" | P_BC - empirical {x['p0'].mean() - e:+.3f} (original check) | {lag} "
+              "(amendment 1: the gate for the bot's own states)")
 
     print("\nP1 PREMISE: gap = P_BC(H) - P_BC(B) (cluster 95% CI); CONFIRMED if >= 0.15 in both B1, B2")
     feats = [str(f) for f in h["names"]]

@@ -92,3 +92,23 @@ Here p is mean P_BC and w is the share of ticks. An empty human bin takes the ov
 ## Not in scope
 
 Any fix. The result decides what a fix must target, and the fix gets its own pre-registration.
+
+## Amendment 1 (2026-10-09, after the dry run, before any measured data)
+
+**The dry run** used data outside the measurement: 3 held-out human replays against opponent 13,
+and the flicker test's direction-coupled BC capture `bc-dir-t1_L3_c7`, both scored by BC s0. Check 1
+came out borderline: P_BC 0.301 against empirical 0.252, +0.049.
+
+**The check as written compares the wrong decision.**
+* It scores the policy at r, but the inputs on r+1..r+5 were chosen by the decisions that governed
+  them, made up to 4 ticks EARLIER. The threat was less imminent then.
+* The DLL (`session.cpp` agentTick) decides every 5th FIGHT tick counted from the round's first.
+  The capture does not mark that phase.
+
+**The amended gate for check 1 is a LAG-MATCHED prediction.**
+* Each tick u of the window takes the mean of the policy's P(away at u) over the 5 decisions that
+  could have set it: rows u-1..u-5, at chunk tick u - d - 1.
+* This is averaged over the same valid ticks as the empirical away.
+* The gate stays at 0.05. The original check is printed beside it.
+* The primary measure (P_BC at r, on human against bot states, scored the same way for both) is
+  unchanged.
