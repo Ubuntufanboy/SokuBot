@@ -62,7 +62,9 @@ def read(f: str, me: int, dedup: bool = True) -> dict:
     K = sum(1 for c in header if (g := PR.match(c)) and g.group(1) == str(2 - me))
     names = {"bf": "battle_frame", "hp": m + "hp", "hp2": t + "hp", "a": m + "action",
              "a2": t + "action", "x": m + "x", "y": m + "y", "vx": m + "vx", "vy": m + "vy",
-             "dir": m + "dir", "left": m + "left", "right": m + "right", "x2": t + "x",
+             "dir": m + "dir", "left": m + "left", "right": m + "right", "up": m + "up",
+             "down": m + "down", "spirit": m + "spirit", "max_spirit": m + "max_spirit",
+             "crushed": m + "crushed", "x2": t + "x",
              "y2": t + "y", "hb2": t + "hitboxes", "pn2": t + "proj_n"}
     slot = {f"pr_{q}": [col[f"{t}pr{k}_{q}"] for k in range(K)]
             for q in ("x", "y", "vx", "vy", "dir", "hb")}
