@@ -224,3 +224,23 @@ def test_compare_calls(tmp_path, capsys):
                         str(tmp_path / "ctl.npz"), "--bots-threat", str(tmp_path / f), "--bots-control",
                         str(tmp_path / "ctl.npz"), "--boot", "50"]) == 0
         assert f"pair: {want}" in capsys.readouterr().out
+
+
+def test_threat_block_follows_the_edits():
+    """The threat-v1 columns are rebuilt from the EDITED rows: removing the on-course bullet changes
+    them, so a policy that read them could respond."""
+    from sokubot.rl.extra import THREAT, extra_torch
+    col, a = capture()
+    rows = rows_at()
+    hand = np.stack([np.stack([a[:, col[f"p{i}_{h}"]] for h in HAND_COLUMNS], 1) for i in (1, 2)], 1)
+    blocks = {}
+    for e in ("E0", "Tc", "Ta"):
+        A = cc.edit_rows(col, a, rows, 0, e)
+        st, pr, _ = _channels(lambda n: A[:, col[n]], len(A), cc.SLOTS, "t")
+        n = len(A)
+        x = extra_torch(THREAT, torch.from_numpy(hand[rows].reshape(n, 2, -1).astype(np.float32)),
+                        torch.tensor([(cc.CIRNO, cc.YUYUKO)] * n), torch.zeros(n, dtype=torch.long),
+                        torch.from_numpy(st), torch.from_numpy(pr))
+        blocks[e] = x[:, -38:].numpy()
+    assert np.abs(blocks["E0"] - blocks["Tc"]).max() > 0.05
+    assert np.abs(blocks["E0"] - blocks["Ta"]).max() > 0.05
