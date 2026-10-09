@@ -50,16 +50,26 @@ ATTACK = np.isin(np.arange(len(CLASSES)), [CLASSES.index(c) for c in ("attack", 
 PR = re.compile(r"p(\d)_pr(\d+)_x$")
 
 
-def read(f: str, me: int, dedup: bool = True) -> dict:
-    """One capture -> Cirno's (`me`) and the opponent's columns, deduplicated on battle_frame
-    (eval captures repeat rows; `dedup=False` keeps the raw rows, which a bank's ROW indexes)."""
+def parse(f: str, dedup: bool = True) -> tuple[dict, np.ndarray]:
+    """One capture -> ({column: index}, float32 [rows, cols]), deduplicated on battle_frame (eval
+    captures repeat rows; `dedup=False` keeps the raw rows, which a bank's ROW indexes)."""
     op = gzip.open if f.endswith(".gz") else open
     with op(f, "rt") as fh:
         header = fh.readline().strip().split(",")
         body = fh.read()
     col = {c: i for i, c in enumerate(header)}
+    vals = np.fromstring(body.replace("\n", ","), dtype=np.float32, sep=",")
+    n = len(vals) // len(header)
+    arr = vals[:n * len(header)].reshape(n, len(header))
+    if dedup:
+        arr = arr[np.r_[True, arr[1:, col["battle_frame"]] != arr[:-1, col["battle_frame"]]]]
+    return col, arr
+
+
+def columns(col: dict, arr: np.ndarray, me: int) -> dict:
+    """Parsed capture -> Cirno's (`me`) and the opponent's columns."""
     m, t = f"p{me + 1}_", f"p{2 - me}_"
-    K = sum(1 for c in header if (g := PR.match(c)) and g.group(1) == str(2 - me))
+    K = sum(1 for c in col if (g := PR.match(c)) and g.group(1) == str(2 - me))
     names = {"bf": "battle_frame", "hp": m + "hp", "hp2": t + "hp", "a": m + "action",
              "a2": t + "action", "x": m + "x", "y": m + "y", "vx": m + "vx", "vy": m + "vy",
              "dir": m + "dir", "left": m + "left", "right": m + "right", "up": m + "up",
@@ -68,15 +78,16 @@ def read(f: str, me: int, dedup: bool = True) -> dict:
              "y2": t + "y", "hb2": t + "hitboxes", "pn2": t + "proj_n"}
     slot = {f"pr_{q}": [col[f"{t}pr{k}_{q}"] for k in range(K)]
             for q in ("x", "y", "vx", "vy", "dir", "hb")}
-    vals = np.fromstring(body.replace("\n", ","), dtype=np.float32, sep=",")
-    n = len(vals) // len(header)
-    arr = vals[:n * len(header)].reshape(n, len(header))
-    if dedup:
-        arr = arr[np.r_[True, arr[1:, col["battle_frame"]] != arr[:-1, col["battle_frame"]]]]
     d = {k: arr[:, col[c]].astype(np.float64) for k, c in names.items()}
     d.update({k: arr[:, ix].astype(np.float64) for k, ix in slot.items()})
     d["K"] = K
     return d
+
+
+def read(f: str, me: int, dedup: bool = True) -> dict:
+    """One capture -> Cirno's (`me`) and the opponent's columns (`parse` then `columns`)."""
+    col, arr = parse(f, dedup)
+    return columns(col, arr, me)
 
 
 def _sgn(v: np.ndarray) -> np.ndarray:
