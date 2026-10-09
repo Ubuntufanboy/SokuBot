@@ -8,7 +8,7 @@ Array 62372909, 14/14 tasks COMPLETED, code 593450a. Outputs on amarel:
 | Hypothesis | Verdict |
 |---|---|
 | H1 (hidden action identity) as the main cause | **Refuted in substance; PARTIAL under the amended rules** |
-| H2 (information present, unused) | **MATERIAL** |
+| H2 (information present, unused) | **MATERIAL** by rule. But 87-89% of the bots' visible hits came while Cirno was already committed 5 ticks before contact: the threat was in the observation, but the bot was locked into an action. Whether it was visible when the commitment BEGAN was not measured here. |
 | H3 (unseeable) | Untestable at LEAD = 5 (as amended); at LEAD = 10, descriptive, ~0 |
 
 **The user's objection (projectiles are visible, so H1 cannot be the whole story) was right.** It
@@ -53,8 +53,9 @@ before contact:
 
 * **The excess lies while committed.** That is +4.1 to +6.1/min against a total excess of +4.0 to
   +6.2/min.
-* **While free, bots are hit at the human rate or less per fight-minute.** They are also free less of
-  the time, so per free minute the rate is similar, not lower.
+* **Per fight-minute, hits while free are at or below the human rate.** But the bots are free only
+  6-8% of the time against humans' 15%. Per FREE minute they are hit 7.1-12.5 times against 5.8 for
+  humans: 1.2-2.2x. See the post-hoc section.
 * **The largest single cell is visible while committed:** human 1.29 against bots 4.3-6.5.
 * **Denominator:**
   * Bots spend 0.68-0.72 of fight time committed, against human 0.59, i.e. 1.16-1.22x.
@@ -130,8 +131,11 @@ to +0.02.
 * **The BC discriminates attack startups from harmless new moves almost exactly as humans do:**
   0.744 against 0.407, compared with humans' 0.778 against 0.420. That is 94% of the human
   difference.
-* So the observation (action_frame, velocities, hitbox counts and history) carries most of what an
-  action id would add.
+* So human guarding in startup states is predictable from the observation (action_frame, velocities,
+  hitbox counts and history) without an action id. That does not show the observation holds all
+  the information an id would.
+* **Every gap carries a positive offset of about +0.02**, including visible and quiet. Net of it, the
+  startup-specific gap is about +0.01, which strengthens the reading against H1.
 * **On the states humans reach, the BC holds away as humans do, in every subset.**
 * **Yuyuko only:** the same within 0.06 (visible +0.04 to +0.06, startup +0.03 to +0.04).
 
@@ -143,36 +147,94 @@ The contact-conditioned table (descriptive, biased by selection) shows gaps of +
 t - 1 before contacts, against +0.02 to +0.03 at quiet ticks. That is the selection bias amendment 1
 predicted: a human who dodged leaves no contact.
 
-## Reading
+## Post-hoc (advisor review, NOT pre-registered): exposure x conversion
+
+`contact_decomp exposure`, on the same captures (array 62373645). Output:
+`~/sokubot-runs/contact-decomp/posthoc/exposure.txt`.
+
+**Time share** [free / committed / other] and **hits per minute IN that state**:
+
+| | time share | hits per state-minute |
+|---|---|---|
+| human | 0.153 / 0.588 / 0.259 | 5.8 / 7.8 / 1.5 |
+| BC vs COM | 0.072 / 0.696 / 0.232 | 12.5 / 14.9 / 2.7 |
+| PPO vs COM | 0.063 / 0.719 / 0.218 | 10.7 / 14.8 / 3.4 |
+| BC vs BC-Yuyuko | 0.075 / 0.679 / 0.246 | 8.1 / 13.4 / 2.9 |
+| PPO vs BC-Yuyuko | 0.066 / 0.706 / 0.228 | 7.1 / 12.3 / 3.4 |
+
+The bots are about 1.2-2.2x as exposed per minute in EVERY state, free included.
+
+**Exposure** is the share of fight time with a visible threat on course. It uses the visible
+category's own test, applied to every tick. **Conversion** is visible-category hits per minute of
+that exposure.
+
+| | exposure, all states | exposure while committed | conversion free / committed |
+|---|---|---|---|
+| human | 0.145 | 0.045 | 20 / 29 |
+| BC vs COM | 0.153 | 0.086 | 119 / 70 |
+| PPO vs COM | 0.138 | 0.073 | 113 / 90 |
+| BC vs BC-Yuyuko | 0.146 | 0.066 | 58 / 65 |
+| PPO vs BC-Yuyuko | 0.128 | 0.056 | 107 / 80 |
+
+Split: log(bot/human visible hits per fight-minute) = log exposure ratio + log conversion ratio.
+CIs are round-cluster.
+
+| group | committed: exposure | committed: conversion | free: exposure | free: conversion |
+|---|---|---|---|---|
+| BC vs COM | +0.64 | +0.89 [0.80, 0.97] | -0.87 | +1.81 |
+| PPO vs COM | +0.48 | +1.14 | -1.04 | +1.76 |
+| BC vs BC-Yuyuko | +0.38 | +0.82 | -1.17 | +1.09 |
+| PPO vs BC-Yuyuko | +0.22 | +1.03 | -1.54 | +1.70 |
+
+* **Total exposure to visible threats is human-level:** 0.13-0.15 against 0.145. The bots are not
+  in more threatened states overall, against the COM or the clone.
+* **CONVERSION dominates in every group.** Given a threat on course, the bot is hit:
+  * 2.3-3.1x as often per minute as humans while committed;
+  * 3-6x while free.
+* Exposure adds a smaller part while committed (1.25-1.9x): the bot is committed more of the time
+  that a threat is present.
+
+## Reading (revised after the post-hoc)
 
 1. **Not an information problem.**
-   * The threats that hit the bots were in the observation: 71-96% of the excess was visible 5
-     ticks ahead.
-   * The BC already reads the observation well enough to guard like a human on human states,
-     including against attacks whose identity it cannot see.
-   * An action id, or input history, in the observation is not the fix. Stage B (the action-id
-     probe) and a BC retrain with action ids are not warranted by these results.
-2. **Not a guard-reading problem either.**
-   * While free, the bots are not hit more than humans per fight-minute.
-   * The excess is hits while COMMITTED, mostly from visible threats and mostly projectiles.
-   * The bots commit 1.2x as much of the time and are hit 1.6-1.9x as often per committed minute.
-3. **What remains:**
-   * The commitment decision. The bot attacks, dashes or uses a skill when a threat is on course,
-     or into one.
-   * The states the bot reaches. Stage C shows the BC choosing like a human on HUMAN states; in
-     game it plays from its own states.
+   * 71-96% of the excess hits were visible 5 ticks ahead.
+   * On human states, the BC guards as humans do in every subset, attack startups included.
+     Human guarding there is predictable without an action id.
+   * The action-id hypothesis is refuted in substance as the main cause.
+2. **Not positioning (exposure) either.** The bots face visible threats about as much of the time
+   as humans do.
+3. **It is CONVERSION: what happens once a threat is on course.**
+   * With a threat on course, the bot is hit 2-6x as often as a human, free or committed.
+   * This IS an in-game defence failure, and the earlier line "while free, not hit more" was wrong
+     per free minute.
+   * Yet on human states the same BC's per-tick P(away) matches humans. Two explanations remain:
+     * **(a) Harder threats.** The bot's threatened states differ from human ones in detail
+       (nearer, faster or denser threats, or a worse starting stance).
+     * **(b) The ticks don't add up.** The bot's per-tick choices, each matching humans on
+       average, do not add up to a successful defence over the many ticks of a threat. Examples:
+       holds that flicker (the flicker test moved all-5 holds from 0.03 to 0.11, against humans'
+       0.30), or grazes and commitments with no follow-through.
 
-   Stage C measured only holding away at free decisions. Whether the BC's probability of STARTING
-   a commitment under a visible threat matches humans' was not measured.
+## Pre-registration deviation: stage B not run
+
+* Under the pre-registration, a PARTIAL stage A (amended rule) triggers stage B, the offline
+  action-id probe. The user approved that probe.
+* It was NOT run. Reason: the excess is not in hidden contacts (0-23% of it); stage C shows human
+  guarding is predictable without the id; and the post-hoc puts the loss in conversion of VISIBLE
+  threats.
+* Skipping it is a proposal for the user to decide, not a decision already made. It is ready to
+  build if wanted.
 
 ## Next (proposed, not run)
 
-Stage C's machinery, applied to commitment starts, runs offline at no cost:
-* on held-out human states, the BC's P(start an attack, dash or skill in the chunk) against the
-  human's actual start, with a visible threat on course and without;
-* in game, the same conditional hazard for the bots against humans.
+**Matched-threat conversion** separates (a) from (b), offline and cheaply:
+* Stratify visible-threat ticks by threat severity: time to impact, miss distance, number of live
+  threats, and melee or projectile.
+* Compare human and bot conversion WITHIN strata.
+* Report what the bot did over the threat's ticks: held away, grazed (dash or fly), committed, or
+  moved.
 
-| If the BC on human states is... | It means... |
+| Result | Points to |
 |---|---|
-| calibrated, but the bots in game commit more often under visible threats | the states the bot reaches, and closed-loop compounding |
-| over-committing under visible threats | the BC fails to use present information in the commit choice |
+| The bot converts more in matched strata | (b): execution and per-tick independence, or choices on its own states |
+| Similar within strata, but the bot sits in harsher ones | (a): which threats it lets itself face |
