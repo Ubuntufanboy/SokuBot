@@ -81,13 +81,15 @@ def _sgn(v: np.ndarray) -> np.ndarray:
     return np.where(v > 0, 1.0, np.where(v < 0, -1.0, 0.0))
 
 
-def threat(d: dict, ticks: np.ndarray, slots: int, horizon: float = HORIZON) -> np.ndarray:
-    """bool [len(ticks)]: an opponent object with a live hitbox among the first `slots` is on Cirno
-    or will pass within HIT_PX of her centre within `horizon` ticks, at its velocity relative to
-    hers (vscom.imminent_bullet, vectorised; the same clamps as data/state._channels)."""
+def threat_objects(d: dict, ticks: np.ndarray, slots: int,
+                   horizon: float = HORIZON) -> tuple[np.ndarray, np.ndarray]:
+    """Per tick and object among the first `slots`: (threatening [n, k], time to impact [n, k],
+    0 for an object on Cirno now). Threatening = a live opponent hitbox that is on Cirno, or will
+    pass within HIT_PX of her centre within `horizon` ticks, at its velocity relative to hers
+    (vscom.imminent_bullet, vectorised; the same clamps as data/state._channels)."""
     k = min(slots, d["K"])
     if k == 0 or len(ticks) == 0:
-        return np.zeros(len(ticks), bool)
+        return np.zeros((len(ticks), max(k, 1)), bool), np.zeros((len(ticks), max(k, 1)))
     g = lambda q: d[q][ticks, :k]
     live = (d["pn2"][ticks, None] > np.arange(k)) & (g("pr_hb") > 0)
     span = 4.0 * STAGE_SPAN
@@ -100,7 +102,13 @@ def threat(d: dict, ticks: np.ndarray, slots: int, horizon: float = HORIZON) -> 
     tt = np.where(approaching, -dv / np.maximum(vv, 0.25), 0.0)
     miss = np.hypot(dx + vx * tt, dy + vy * tt)
     on_now = np.hypot(dx, dy) < HIT_PX
-    return (live & ((approaching & (tt <= horizon) & (miss < HIT_PX)) | on_now)).any(1)
+    hit = live & ((approaching & (tt <= horizon) & (miss < HIT_PX)) | on_now)
+    return hit, np.where(on_now, 0.0, tt)
+
+
+def threat(d: dict, ticks: np.ndarray, slots: int, horizon: float = HORIZON) -> np.ndarray:
+    """bool [len(ticks)]: any object of `threat_objects` is threatening."""
+    return threat_objects(d, ticks, slots, horizon)[0].any(1)
 
 
 def near(d: dict, ticks: np.ndarray) -> np.ndarray:
