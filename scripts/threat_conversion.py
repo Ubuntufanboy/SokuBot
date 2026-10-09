@@ -41,7 +41,10 @@ N_STRATA = 19
 TTI_EDGES = (5.0, 10.0, 20.0)                # buckets [0,5] (5,10] (10,20] (20,30]
 DIST_EDGES = (0.1, 0.2)                      # stage widths
 STATES = ("free", "committed", "other")
-BEHAVIOURS = ("commit", "graze", "guard", "partial", "other")
+# "contact next" (2026-10-09 fix): the window's first tick is already stun, so nothing could be
+# done in it; before the fix these ticks fell into "other" with their outcome already decided.
+BEHAVIOURS = ("commit", "graze", "guard", "partial", "other", "contact next")
+NB = len(BEHAVIOURS)
 COMMIT_CLASSES = ("dash", "attack", "skill", "spell")
 DASH = CLASSES.index("dash")
 KIND_OF = np.array([0] * 12 + [1] * 3 + [2] * 4)          # projectile / melee / both
@@ -84,7 +87,8 @@ def tally_round(d: dict, idx: np.ndarray) -> dict:
     out = {"ticks": int(alive.sum()),
            "st_ticks": np.zeros((N_STRATA, 3), int), "st_hits": np.zeros((N_STRATA, 3), int),
            "st_blocks": np.zeros((N_STRATA, 3), int),
-           "beh_ticks": np.zeros(5, int), "beh_hits": np.zeros(5, int), "beh_blocks": np.zeros(5, int),
+           "beh_ticks": np.zeros((NB, 2), int), "beh_hits": np.zeros((NB, 2), int),
+           "beh_blocks": np.zeros((NB, 2), int),
            "com_ticks": np.zeros((4, 2), int), "com_hits": np.zeros((4, 2), int)}
     r = np.flatnonzero(vis[:n - W]) if n > W else np.array([], int)
     if len(r):
@@ -105,10 +109,13 @@ def tally_round(d: dict, idx: np.ndarray) -> dict:
         graze = (valid & (wc == DASH)).any(1)
         guard = valid.any(1) & (away | ~valid).all(1)
         partial = (valid & away).any(1)
-        beh = np.where(commit, 0, np.where(graze, 1, np.where(guard, 2, np.where(partial, 3, 4))))
-        np.add.at(out["beh_ticks"], beh, 1)
-        np.add.at(out["beh_hits"], beh, hit[f].astype(int))
-        np.add.at(out["beh_blocks"], beh, blk[f].astype(int))
+        nvalid = valid.sum(1)
+        beh = np.where(nvalid == 0, 5, np.where(commit, 0, np.where(graze, 1, np.where(
+            guard, 2, np.where(partial, 3, 4)))))
+        two = (nvalid >= 2).astype(int)                               # sensitivity: >= 2 ticks to act
+        np.add.at(out["beh_ticks"], (beh, two), 1)
+        np.add.at(out["beh_hits"], (beh, two), hit[f].astype(int))
+        np.add.at(out["beh_blocks"], (beh, two), blk[f].astype(int))
         # committed at r: its class, and whether the commitment began with a threat already visible
         c = state == 1
         com = cd.COMMIT[cls]
@@ -260,17 +267,25 @@ def report(a) -> int:
             line += f" | {ws:.3f} / {t['st_hits'][s].sum() / max(t['st_ticks'][s].sum(), 1):.3f}"
         print(line)
 
-    print("\nFREE at r: behaviour share / hit hazard [" + ", ".join(BEHAVIOURS) + "]")
-    for name, p in [("human", hp)] + groups:
-        t = total(p)
-        sh = t["beh_ticks"] / t["beh_ticks"].sum()
-        hz = t["beh_hits"] / np.maximum(t["beh_ticks"], 1)
-        print(f"  {name:20s} " + " ".join(f"{b} {s:.3f}/{z:.3f}" for b, s, z in zip(BEHAVIOURS, sh, hz)))
-    print("  split (total = efficacy at the human mix + choice of mix):")
-    for name, p in groups:
-        t = total(p)
-        sp = mix_split(ht["beh_ticks"], ht["beh_hits"], t["beh_ticks"], t["beh_hits"])
-        print(f"  {name:20s} {sp[0]:+.3f} = efficacy {sp[1]:+.3f} + choice {sp[2]:+.3f}")
+    for label, cols in (("all", [0, 1]), (">= 2 ticks to act (sensitivity)", [1])):
+        print(f"\nFREE at r, {label}: behaviour share / hit hazard / block hazard")
+        ref = ht["beh_ticks"][:, cols].sum(1), ht["beh_hits"][:, cols].sum(1)
+        hz_h = ref[1] / np.maximum(ref[0], 1)
+        for name, p in [("human", hp)] + groups:
+            t = total(p)
+            tk, hh, bb = (t[k][:, cols].sum(1) for k in ("beh_ticks", "beh_hits", "beh_blocks"))
+            print(f"  {name:20s} n {tk.sum():6d} " + " ".join(
+                f"{b} {s_:.3f}/{z:.3f}/{q:.3f}" for b, s_, z, q in
+                zip(BEHAVIOURS, tk / tk.sum(), hh / np.maximum(tk, 1), bb / np.maximum(tk, 1))))
+        print("  where each bot's excess free hits sit (its ticks at the HUMAN hazard per behaviour):")
+        for name, p in groups:
+            t = total(p)
+            tk, hh = t["beh_ticks"][:, cols].sum(1), t["beh_hits"][:, cols].sum(1)
+            ex = hh - tk * hz_h
+            print(f"  {name:20s} excess {ex.sum():7.1f} | " + " ".join(
+                f"{b} {e / ex.sum():+.2f}" for b, e in zip(BEHAVIOURS, ex)))
+    print("  CHECK blocks in 'other' (no away held: should be ~0): " + ", ".join(
+        f"{name} {int(total(p)['beh_blocks'][4].sum())}" for name, p in [("human", hp)] + groups))
 
     print("\nCOMMITTED at r: class share / hit hazard [" + ", ".join(COMMIT_CLASSES) + "], and the "
           "share of committed threatened ticks whose commitment BEGAN with a threat visible")

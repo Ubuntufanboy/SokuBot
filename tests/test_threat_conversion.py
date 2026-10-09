@@ -20,8 +20,11 @@ def test_tally_round(tmp_path):
     assert st[13, 2] == 5 and hits[13, 2] == 0
     assert np.array(r["st_blocks"])[13, 2] == 0
     assert st.sum() == 11
-    beh = np.array(r["beh_ticks"])
-    assert beh[4] == 6 and np.array(r["beh_hits"])[4] == 5   # free, no away held: "other"
+    beh, bh = np.array(r["beh_ticks"]).sum(1), np.array(r["beh_hits"]).sum(1)
+    # 44..48: free, no away held -> "other" (hit within 5 for 45..48); 49: its next tick is the
+    # hit itself, nothing could be done -> "contact next" (before the fix this inflated "other")
+    assert beh[4] == 5 and bh[4] == 4
+    assert beh[5] == 1 and bh[5] == 1
 
 
 def _p(ticks, hits):

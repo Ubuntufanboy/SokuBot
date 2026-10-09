@@ -54,7 +54,8 @@ def round_rows(d: dict, idx: np.ndarray) -> dict:
     sp = np.where(msp > 0, d["spirit"][idx[r]] / np.maximum(msp, 1), 0)
     crushed = (d["crushed"][idx[win]] > 0).any(1)
     g = guard
-    return {"hit": hit[g], "up": up[g], "down": down[g], "air": air[g], "sp": sp[g], "crushed": crushed[g]}
+    return {"hit": hit[g], "up": up[g], "down": down[g], "air": air[g], "sp": sp[g], "crushed": crushed[g],
+            "two": valid.sum(1)[g] >= 2}
 
 
 def main(argv=None) -> int:
@@ -70,7 +71,7 @@ def main(argv=None) -> int:
         rng = np.random.default_rng(0)
         files = (capture_files([], a.bank, a.captures, 7, 300, False, rng) if src == "human"
                  else capture_files([src], None, None, 7, 0, False, rng))
-        acc = {k: [] for k in ("hit", "up", "down", "air", "sp", "crushed")}
+        acc = {k: [] for k in ("hit", "up", "down", "air", "sp", "crushed", "two")}
         for f, me in files:
             d = cd.read(f, me)
             if len(d["bf"]) < 100:
@@ -85,8 +86,9 @@ def main(argv=None) -> int:
         hz = lambda m: (int(m.sum()), float(v["hit"][m].mean()) if m.sum() else float("nan"))
         n = len(v["hit"])
         res = {"n": n, "hazard": float(v["hit"].mean()) if n else float("nan")}
-        for lab, m in (("ground, no up", ~v["air"] & ~v["up"]), ("ground, up held", ~v["air"] & v["up"]),
+        for lab, m in ((">= 2 ticks held", v["two"].astype(bool)), ("ground, no up", ~v["air"] & ~v["up"]), ("ground, up held", ~v["air"] & v["up"]),
                        ("air, no up", v["air"] & ~v["up"]), ("air, up held", v["air"] & v["up"]),
+                       ("air, >= 2 ticks", v["air"] & v["two"]), ("ground, >= 2 ticks", ~v["air"] & v["two"]),
                        ("down held", v["down"]), ("spirit<0.25", v["sp"] < 0.25),
                        ("spirit 0.25-0.5", (v["sp"] >= 0.25) & (v["sp"] < 0.5)), ("spirit>=0.5", v["sp"] >= 0.5)):
             res[lab] = hz(m)
