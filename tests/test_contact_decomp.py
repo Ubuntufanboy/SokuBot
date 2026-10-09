@@ -6,7 +6,7 @@ import numpy as np
 from scripts import contact_decomp as cd
 
 K = 10
-PER = ("x", "y", "vx", "vy", "dir", "action", "hitboxes", "hp", "left", "right", "up", "down", "spirit",
+PER = ("x", "y", "vx", "vy", "dir", "action", "hitboxes", "hp", "left", "right", "up", "down", "d", "spirit",
        "max_spirit", "crushed", "proj_n")
 SLOT = ("x", "y", "vx", "vy", "dir", "act", "hb")
 

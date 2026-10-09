@@ -73,7 +73,7 @@ def columns(col: dict, arr: np.ndarray, me: int) -> dict:
     names = {"bf": "battle_frame", "hp": m + "hp", "hp2": t + "hp", "a": m + "action",
              "a2": t + "action", "x": m + "x", "y": m + "y", "vx": m + "vx", "vy": m + "vy",
              "dir": m + "dir", "left": m + "left", "right": m + "right", "up": m + "up",
-             "down": m + "down", "spirit": m + "spirit", "max_spirit": m + "max_spirit",
+             "down": m + "down", "dbtn": m + "d", "spirit": m + "spirit", "max_spirit": m + "max_spirit",
              "crushed": m + "crushed", "x2": t + "x",
              "y2": t + "y", "hb2": t + "hitboxes", "pn2": t + "proj_n"}
     slot = {f"pr_{q}": [col[f"{t}pr{k}_{q}"] for k in range(K)]
