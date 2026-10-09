@@ -380,7 +380,7 @@ def exposure(a) -> int:
           "(all categories)")
     for name, s, _ in rows:
         sh = s["time_st"] / s["time_st"].sum()
-        hz = s["hits"].sum(0) / np.maximum(s["time_st"], 1e-9)
+        hz = s["hits"].sum(0) * s["minutes"] / np.maximum(s["time_st"], 1e-9)   # per state-minute
         print(f"  {name:22s} | time " + "/".join(f"{v:.3f}" for v in sh)
               + " | hits per state-minute " + "/".join(f"{v:5.2f}" for v in hz))
     print("\nVISIBLE-threat EXPOSURE (share of fight time with a visible threat, per state) and "
