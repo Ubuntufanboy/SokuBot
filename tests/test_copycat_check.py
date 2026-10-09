@@ -170,6 +170,10 @@ def _fake(path, copycat: bool, n=400, seed=0):
         z[f"{g}|F7"] = np.where(moving, 1, 2)
         z[f"{g}|walkback"] = moving.astype(int)
         z[f"{g}|still"] = (~moving).astype(int)
+        z[f"{g}|kind"] = rng.integers(0, 3, n) if threat else np.full(n, -1)
+        z[f"{g}|opp_cls"] = rng.integers(0, 9, n)
+        z[f"{g}|sep"] = rng.integers(0, 4, n)
+        z[f"{g}|stun_hist"] = rng.integers(0, 2, n)
         for e in cc.EDITS:
             motion, thr = cc.parts(e)
             mv = moving & (motion not in ("M", "M2"))
@@ -201,3 +205,11 @@ def test_part0(tmp_path, capsys):
              emp=np.clip(pt0 + rng.normal(0, 0.05, n), 0, 1))
     assert cc.main(["part0", "--human", str(tmp_path / "gs.npz"), "--boot", "50"]) == 0
     assert "COPYCAT-DEFICIT SIGNATURE" in capsys.readouterr().out
+
+
+def test_posthoc_runs(tmp_path, capsys):
+    f = tmp_path / "H.npz"
+    _fake(f, True)
+    assert cc.main(["posthoc", "--human", str(f), "--bots", str(f), "--boot", "20"]) == 0
+    out = capsys.readouterr().out
+    assert "CLEAN: projectile only" in out and "separation" in out

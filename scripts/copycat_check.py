@@ -35,6 +35,7 @@ import torch
 from scripts import contact_decomp as cd
 from scripts import guard_shift as gs
 from scripts import threat_conversion as tc
+from scripts.flicker_eval import CLASSES
 from scripts.matchup_profile import capture_files
 from sokubot.data.state import FLOOR_EPS, HAND_COLUMNS, _channels
 from sokubot.rl.extra import extra_torch
@@ -218,6 +219,14 @@ def profile(a) -> int:
                 put(g, "F7", feats["F7 velocity vs opponent"])
                 put(g, "walkback", (d["a"][idx[r]] == 5).astype(int))
                 put(g, "still", still(d, rows).astype(int))
+                # POST-HOC (review): what carries the residual at rest without threat inputs?
+                put(g, "kind", np.where(st[r] >= 0, tc.KIND_OF[np.maximum(st[r], 0)], -1))
+                put(g, "opp_cls", feats["F10 opponent class"])
+                put(g, "sep", feats["F5 separation"])
+                cls = cd.action_class(d["a"][idx])
+                stun = (cls == cd.HIT) | (cls == cd.BLK)
+                put(g, "stun_hist", stun[np.clip(r[:, None] - np.arange(W * (H - 1) + 1)[None, :], 0, None)]
+                    .any(1).astype(int))
                 ref = gs._lr(model, state, proj, hand, chars, me, rows)
                 for e in (EDITS if g != "threat-air" else AIR_EDITS):
                     A = edit_rows(col, arr, rows, me, e)
@@ -409,6 +418,51 @@ def report(a) -> int:
     return 0
 
 
+def posthoc(a) -> int:
+    """POST-HOC (review, not pre-registered): split the residual at rest without threat inputs,
+    P(M+Ta) on threatened ground ticks against calm ground ticks, by threat kind, the opponent's
+    action class, blockstun/hitstun in the window and separation."""
+    rng = np.random.default_rng(0)
+    for path in [a.human, *a.bots]:
+        z = load(path)
+        tg, cg = group(z, "threat-ground"), group(z, "calm-ground")
+        U = np.unique(np.r_[tg["cluster"], cg["cluster"]])
+        seps = gs.FEATURES["F5 separation"]
+        cal = {b: cg["sep"] == b for b in range(len(seps))}
+        print(f"== {Path(path).stem}: threatened ground {len(tg['cluster'])}, calm ground {len(cg['cluster'])}"
+              f" | calm at rest without threat P(M+Ta) {cg['pa_MTa'].mean():.3f}")
+        print("   calm by separation: " + " | ".join(f"{seps[b]} n {cal[b].sum()} {cg['pa_MTa'][cal[b]].mean():.3f}"
+                                                  for b in cal if cal[b].any()))
+        opp = np.array(CLASSES)[tg["opp_cls"]]
+        attacking = np.isin(opp, ("attack", "skill", "spell"))
+        subsets = [
+            ("all", np.ones(len(opp), bool)),
+            ("projectile only", tg["kind"] == 0), ("melee only", tg["kind"] == 1), ("both", tg["kind"] == 2),
+            ("opponent attack/skill/spell", attacking), ("opponent free", opp == "free"),
+            ("opponent dash", opp == "dash"), ("opponent stunned", np.isin(opp, ("hitstun", "blockstun"))),
+            ("stun in window", tg["stun_hist"] == 1), ("no stun in window", tg["stun_hist"] == 0),
+            *((f"separation {seps[b]}", tg["sep"] == b) for b in range(len(seps))),
+            ("CLEAN: projectile only, no stun, opp not attacking",
+             (tg["kind"] == 0) & (tg["stun_hist"] == 0) & ~attacking),
+        ]
+        print(f"   {'subset':52s} {'n':>5s} {'share':>5s} | {'E0':>5s} {'Ta':>5s} {'M':>5s} {'M+Ta':>5s} | "
+              "residual vs calm (all) | vs calm, same separation mix [95% CI]")
+        for lab, m in subsets:
+            if m.sum() < 20:
+                print(f"   {lab:52s} {m.sum():5d}  (too few)")
+                continue
+            w = np.array([(tg["sep"][m] == b).mean() for b in range(len(seps))])
+            ref = [(-w[b] , cg["pa_MTa"][cal[b]], cg["cluster"][cal[b]]) for b in range(len(seps))
+                   if w[b] > 0 and cal[b].any()]
+            wsum = sum(-t[0] for t in ref)
+            ref = [(t[0] / wsum, t[1], t[2]) for t in ref]
+            terms = [(1.0, tg["pa_MTa"][m], tg["cluster"][m]), *ref]
+            v = {e: tg[f"pa_{e}"][m].mean() for e in ("E0", "Ta", "M", "MTa")}
+            print(f"   {lab:52s} {m.sum():5d} {m.mean():5.2f} | {v['E0']:.3f} {v['Ta']:.3f} {v['M']:.3f} {v['MTa']:.3f} | "
+                  f"{v['MTa'] - cg['pa_MTa'].mean():+.3f}                 | {ci(terms, U, a.boot, rng)}")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -429,8 +483,12 @@ def main(argv=None) -> int:
     r.add_argument("--human", type=Path, required=True)
     r.add_argument("--bots", type=Path, nargs="*", default=[])
     r.add_argument("--boot", type=int, default=1000)
+    o = sub.add_parser("posthoc")
+    o.add_argument("--human", type=Path, required=True)
+    o.add_argument("--bots", type=Path, nargs="*", default=[])
+    o.add_argument("--boot", type=int, default=1000)
     a = ap.parse_args(argv)
-    return {"profile": profile, "part0": part0, "report": report}[a.cmd](a)
+    return {"profile": profile, "part0": part0, "report": report, "posthoc": posthoc}[a.cmd](a)
 
 
 if __name__ == "__main__":
