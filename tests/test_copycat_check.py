@@ -213,3 +213,14 @@ def test_posthoc_runs(tmp_path, capsys):
     assert cc.main(["posthoc", "--human", str(f), "--bots", str(f), "--boot", "20"]) == 0
     out = capsys.readouterr().out
     assert "CLEAN: projectile only" in out and "separation" in out
+
+
+def test_compare_calls(tmp_path, capsys):
+    _fake(tmp_path / "ctl.npz", True)                     # bullets do not matter
+    _fake(tmp_path / "thr_blind.npz", True, seed=0)
+    _fake(tmp_path / "thr_reads.npz", False, seed=0)      # same ticks (seed 0), threat drives P(away)
+    for f, want in (("thr_blind.npz", "BLIND"), ("thr_reads.npz", "READS")):
+        assert cc.main(["compare", "--label", "pair", "--threat", str(tmp_path / f), "--control",
+                        str(tmp_path / "ctl.npz"), "--bots-threat", str(tmp_path / f), "--bots-control",
+                        str(tmp_path / "ctl.npz"), "--boot", "50"]) == 0
+        assert f"pair: {want}" in capsys.readouterr().out

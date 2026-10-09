@@ -463,6 +463,58 @@ def posthoc(a) -> int:
     return 0
 
 
+def compare(a) -> int:
+    """A threat-input policy against its matched control on the SAME ticks (2026-10-09
+    copycat-threat-policies pre-registration): BLIND / READS / PARTIAL, from D_c = R_c(threat) -
+    R_c(control), paired cluster bootstrap."""
+    rng = np.random.default_rng(0)
+    A, C = load(a.threat), load(a.control)
+    for name, z in (("threat", A), ("control", C)):
+        viol = sum(int(z[f"viol_{e}"]) for e in EDITS)
+        if float(z["null_max"]) >= 1e-5 or viol:
+            print(f"GATE FAILED for the {name} policy: null max {float(z['null_max']):.2e}, violations {viol}")
+            return 1
+    ta, tc_, ca = group(A, "threat-ground"), group(C, "threat-ground"), group(A, "calm-ground")
+    cc_ = group(C, "calm-ground")
+    if not (np.array_equal(ta["cluster"], tc_["cluster"]) and np.array_equal(ca["cluster"], cc_["cluster"])):
+        print("the two files do not hold the same ticks: not comparable")
+        return 1
+    U = np.unique(np.r_[ta["cluster"], ca["cluster"]])
+    cl = ta["cluster"]
+    print(f"{a.label}: threat {Path(a.threat).stem} vs control {Path(a.control).stem} | "
+          f"threatened ground {len(cl)}, calm ground {len(ca['cluster'])}")
+    vals = {}
+    for name, t, c in (("threat", ta, ca), ("control", tc_, cc_)):
+        G = [(1.0, t["pa_E0"], t["cluster"]), (-1.0, c["pa_E0"], c["cluster"])]
+        Ra = [(1.0, t["pa_M"] - t["pa_MTa"], cl)]
+        Rc = [(1.0, t["pa_M"] - t["pa_MTc"], cl)]
+        vals[name] = (stat(G), stat(Ra), stat(Rc))
+        print(f"  {name:8s} E0 {t['pa_E0'].mean():.3f} calm {c['pa_E0'].mean():.3f} | G {ci(G, U, a.boot, rng)} | "
+              f"R_a {ci(Ra, U, a.boot, rng)} | R_c {ci(Rc, U, a.boot, rng)} | motion intact: E0-Ta "
+              f"{(t['pa_E0'] - t['pa_Ta']).mean():+.3f}, E0-Tc {(t['pa_E0'] - t['pa_Tc']).mean():+.3f}")
+    Dc = [(1.0, (ta["pa_M"] - ta["pa_MTc"]) - (tc_["pa_M"] - tc_["pa_MTc"]), cl)]
+    Da = [(1.0, (ta["pa_M"] - ta["pa_MTa"]) - (tc_["pa_M"] - tc_["pa_MTa"]), cl)]
+    lo = float(np.percentile(boot(Dc, U, a.boot, rng), 2.5))
+    print(f"  D_c = R_c(threat) - R_c(control) = {ci(Dc, U, a.boot, rng)} | D_a = {ci(Da, U, a.boot, rng)}")
+    G, _, Rc = vals["threat"]
+    d = stat(Dc)
+    call = ("BLIND" if Rc < 0.25 * G and d < 0.05 else
+            "READS" if Rc >= 0.5 * G and lo > 0 else "PARTIAL")
+    print(f"  -> {a.label}: {call}   (0.25 G = {0.25 * G:.3f}, 0.5 G = {0.5 * G:.3f})")
+    for bt, bc in zip(a.bots_threat, a.bots_control):
+        zt, zc = load(bt), load(bc)
+        for g in ("threat-ground", "threat-air"):
+            gt, gc = group(zt, g), group(zc, g)
+            rest = (f" | at rest: M-MTa {(gt['pa_M'] - gt['pa_MTa']).mean():+.3f} vs {(gc['pa_M'] - gc['pa_MTa']).mean():+.3f}, "
+                    f"M-MTc {(gt['pa_M'] - gt['pa_MTc']).mean():+.3f} vs {(gc['pa_M'] - gc['pa_MTc']).mean():+.3f}"
+                    if "pa_M" in gt else "")
+            print(f"  {Path(bt).stem} {g} (n {len(gt['cluster'])}), threat vs control: E0 {gt['pa_E0'].mean():.3f} vs "
+                  f"{gc['pa_E0'].mean():.3f} | E0-Ta {(gt['pa_E0'] - gt['pa_Ta']).mean():+.3f} vs "
+                  f"{(gc['pa_E0'] - gc['pa_Ta']).mean():+.3f} | E0-Tc {(gt['pa_E0'] - gt['pa_Tc']).mean():+.3f} vs "
+                  f"{(gc['pa_E0'] - gc['pa_Tc']).mean():+.3f}{rest}")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -487,8 +539,16 @@ def main(argv=None) -> int:
     o.add_argument("--human", type=Path, required=True)
     o.add_argument("--bots", type=Path, nargs="*", default=[])
     o.add_argument("--boot", type=int, default=1000)
+    c = sub.add_parser("compare")
+    c.add_argument("--label", required=True)
+    c.add_argument("--threat", type=Path, required=True, help="the threat-input policy's H profile")
+    c.add_argument("--control", type=Path, required=True, help="its matched control's H profile")
+    c.add_argument("--bots-threat", type=Path, nargs="*", default=[])
+    c.add_argument("--bots-control", type=Path, nargs="*", default=[])
+    c.add_argument("--boot", type=int, default=1000)
     a = ap.parse_args(argv)
-    return {"profile": profile, "part0": part0, "report": report, "posthoc": posthoc}[a.cmd](a)
+    return {"profile": profile, "part0": part0, "report": report, "posthoc": posthoc,
+            "compare": compare}[a.cmd](a)
 
 
 if __name__ == "__main__":
