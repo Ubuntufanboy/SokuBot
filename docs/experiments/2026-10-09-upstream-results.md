@@ -75,38 +75,59 @@ against 12% in calm windows.
 **Separation** in the last 30 ticks: humans 0.22 → 0.19 (closing); bots vs COM 0.45 (flat); bots
 vs clone 0.33 → 0.30. The bots fight at about 1.5-2x the human range, against the clone too.
 
-## Reading
+## Post-hoc check (advisor review): anticipation, or continuation through pressure?
 
-1. **The split is NOT in the last 30 ticks' mechanics.**
-   * Jumps are at the human rate.
-   * Dashes track the policy's own D presses.
-   * Per-tick sampling does not inflate starts.
-2. **It is in ANTICIPATION, and anticipation is state-dependent.**
-   * Humans shift hard to away before threats.
-   * The same policy reproduces that shift on human trajectories (+0.29), but not on its own
-     (+0.10 to +0.17).
-   * In calm stretches the two agree.
-   * So the signals that drive human anticipation are present on human trajectories and weaker on
-     the bot's. The bot's trajectories differ from the start: more dash/flight (1.5-1.7x), longer
-     range (1.5-2x, against the clone too), fewer sustained guards through pressure sequences.
-3. **This is closed-loop covariate shift at the trajectory scale.**
-   * Each per-state choice matches humans on human states.
-   * The bot's own states drift toward dash/flight and range.
-   * In those states the human-derived policy neither anticipates nor sustains a guard.
-   * PPO (same numbers) and coupled sampling (same numbers) do not change it.
-4. **The pre-registered mechanisms M1 and M2 are not the answer.** The descriptive anticipation
-   gap was not a pre-registered test. It is post-hoc and should be confirmed before a fix is built
-   on it.
+Humans' pre-threat windows are 35% stun against 12% in calm windows. Many "new" threats arrive in
+the middle of a pressure sequence the human is already guarding, so holding away there is
+CONTINUATION (the guard-shift finding), not anticipation. The same files, restricted to windows
+without stun ticks, and then also without attack or skill ticks:
+
+| rise in P_BC(away), calm → pre-threat | all windows | no stun | no stun, no attack/skill |
+|---|---|---|---|
+| humans | +0.29 | +0.19 (55% of windows kept) | +0.16 (27%) |
+| BC vs COM | +0.10 | +0.08 | **+0.03** (28%) |
+| BC vs clone | +0.17 | +0.13 | **+0.13** (23%) |
+| PPO vs COM / vs clone | +0.11 / +0.14 | +0.08 / +0.11 | +0.04 / +0.13 |
+| coupled BC vs COM | +0.10 | +0.06 | +0.03 |
+
+The inputs agree within 0.02 everywhere.
+
+* **Part of the +0.29 against +0.10-0.17 was stun composition:** continuation through pressure
+  sequences.
+* **On clean windows, the bot vs the human-like CLONE anticipates about 3/4 as much as humans**
+  (+0.13 against +0.16).
+* **Against the COM, it barely anticipates** (+0.03 to +0.08). There it plays at 0.45 range
+  against humans' 0.2, where threats come from afar.
+
+## Reading (revised after the check)
+
+1. **Pre-registered, the clean negatives:**
+   * per-tick independent sampling does NOT inflate the bot's jumps or dashes (M2 no);
+   * the BC's jump/dash choice does not shift by 1.5x in both groups (M1 no);
+   * style against anticipation is mixed (A1).
+2. **Anticipation of fresh threats is only partly missing.**
+   * Against a human-like opponent (the clone) it is about 3/4 of human.
+   * Against the COM, which keeps away, it is small.
+   * The larger part of the original gap was continuation through pressure sequences: the
+     guard-shift finding, seen again from upstream.
+3. **The bot's trajectories differ from the start:** more dash/flight (1.5-1.7x) and longer range
+   (1.5-2x, against the clone too). Those states are where the human-derived policy defends worst.
+   This is closed-loop covariate shift. (An earlier draft also said "fewer sustained guards through
+   pressure sequences"; that was not measured here and is withdrawn.)
+4. **What this set of checks has NOT changed:** most of the excess hits land while the bot is
+   COMMITTED (contact decomposition).
+   * Committed hits are 8.7-10.6/min against human 4.6; the bot is free only 6-8% of the time.
+   * Free-state guarding, onset or continuation, can reach only a minority of the excess.
 
 ## Options for a fix (none run; each needs its own pre-registration)
 
-* **State-distribution matching.** A discriminator between human and bot states as a PPO reward
-  (GAIL/AIRL-style). It targets the drift (range, dash/flight, missing sustained defence) directly.
-  This is the largest build.
-* **A teacher on the bot's own states (DAgger-style).** Relabel threatened and pre-threat states
-  with an anticipatory guard rule. A rule is a crude teacher: the oracle cut damage taken 21% but
-  froze offense.
-* **A soft in-game probe first (cheap, causal).** When a visible threat is on course and Cirno is
-  free, add a bias toward away to the policy. This restores the human anticipation level (+0.29),
-  without overriding buttons the way the oracle did. Measure damage taken AND dealt against the
-  baseline. If it cuts damage taken without the oracle's offense loss, a learned fix has a target.
+* **A soft in-game probe** (cheap, causal, LIMITED reach). When a visible threat is on course and
+  Cirno is free, bias the policy toward away, without overriding buttons the way the oracle did.
+  * Measure damage taken AND dealt.
+  * Ceiling: free-state hits are a minority of the excess, and the oracle found the bot free on
+    only 15% of its firings. Expect a small effect; a null would not refute the diagnosis.
+* **Commitment exposure** (where most of the excess is). The bot dashes/flies and uses skills more,
+  at range, and is hit 1.6-1.9x as often per committed minute. Any fix has to change WHEN it
+  commits.
+* **State-distribution matching** (GAIL/AIRL-style discriminator reward in PPO) addresses the drift
+  as a whole: range, dash/flight share, sustained defence. It is the largest build.
