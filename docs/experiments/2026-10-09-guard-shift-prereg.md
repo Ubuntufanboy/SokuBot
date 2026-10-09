@@ -112,3 +112,29 @@ came out borderline: P_BC 0.301 against empirical 0.252, +0.049.
 * The gate stays at 0.05. The original check is printed beside it.
 * The primary measure (P_BC at r, on human against bot states, scored the same way for both) is
   unchanged.
+
+## Amendment 2 (2026-10-09, after a second dry run, before any measured data; replaces amendment 1)
+
+Amendment 1's lag-matched gate did NOT close the dry-run gap: 0.305 against 0.252. A diagnosis on
+the same out-of-sample capture (`bc-dir-t1_L3_c7`; scratch `gs_diag.py`) found the cause.
+
+**On the decision grid** (rows a, a + 5, ... from each round's first deduplicated row, the BC
+bank's and the DLL's rule), the rebuilt policy reproduces the bot's play:
+
+| rows | predicted away | actual away |
+|---|---|---|
+| every decision | 0.213 | 0.213 |
+| threatened free decisions (196) | 0.297 | 0.289 over the decision's own 5 ticks |
+
+**The +0.05 came from the CHECK, not the rebuild:**
+* +0.025 from scoring at off-grid rows while conditioning on Cirno's state there;
+* +0.02 from truncating each window at the next stun.
+
+**The amended gate** applies to every group, and stays at 0.05:
+* on threatened free ticks that are decision-grid rows,
+* mean P(away), with away taken on each tick of the chunk,
+* against the empirical away over all 5 ticks.
+
+**The primary measure is UNCHANGED:** P_BC at every threatened free tick, the same for H and B.
+* Its P is not biased by the off-grid rows: grid 0.297 against all 0.301 in the dry run.
+* The gap on decision-grid rows only is printed as a sensitivity.

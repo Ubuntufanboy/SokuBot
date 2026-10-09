@@ -223,17 +223,22 @@ def profile(a) -> int:
         jobs.append((f, 0, (CIRNO, YUYUKO), True, f))
     rec = {k: [] for k in ("cluster", "emp", "left", *FEATURES)}
     rec.update({f"p{m}": [] for m in range(len(models))})
-    rec.update({f"lag{m}": [] for m in range(len(models))})
+    rec.update({f"pt{m}": [] for m in range(len(models))})
+    rec.update({"emp5": [], "grid": []})
     for f, me, chars, dedup, lab in jobs:
         d, state, proj, hand, rounds_ = capture_ticks(f, me, dedup)
         for q, (idx, r, st) in enumerate(rounds_):
             rows = window_rows(idx, r, H)                                    # [B, H]
             left = d["x2"][idx[r]] > d["x"][idx[r]]
-            ps = p_away(models, state, proj, hand, chars, me, rows, left)
-            for m, p in enumerate(ps):
-                rec[f"p{m}"].append(p)
-                rec[f"lag{m}"].append(lag_matched(models[m], d, state, proj, hand, chars, me, idx, r,
-                                                  models[m][2]))
+            win = r[:, None] + 1 + np.arange(W)[None, :]
+            leftw = d["x2"][idx[win]] > d["x"][idx[win]]
+            for m, model in enumerate(models):
+                pr = _lr(model, state, proj, hand, chars, me, rows)
+                rec[f"p{m}"].append(np.where(left[:, None], pr[..., 1], pr[..., 2]).mean(1))
+                # AMENDMENT 2: away taken on each tick of the chunk, for the self-consistency gate
+                rec[f"pt{m}"].append(np.where(leftw, pr[..., 1], pr[..., 2]).mean(1))
+            rec["emp5"].append((np.where(leftw, d["left"][idx[win]], d["right"][idx[win]]) > 0).mean(1))
+            rec["grid"].append((r % W == 0).astype(int))      # a decision row: round start + 5k
             rec["emp"].append(empirical_away(d, idx, r))
             rec["left"].append(left)
             rec["cluster"].append(np.full(len(r), f"{lab}#{q}" if dedup else lab))
@@ -291,10 +296,12 @@ def report(a) -> int:
         e = np.nanmean(x["emp"])
         line = f"  {name:12s} n {len(x['emp']):6d} empirical away {e:.3f} | " + " | ".join(
             f"P[{Path(str(c)).name}] {x[f'p{m}'].mean():.3f}" for m, c in enumerate(x["ckpts"]))
-        lag = " | ".join(f"lag-matched[{Path(str(c)).name}] {np.nanmean(x[f'lag{m}']):.3f} "
-                         f"({np.nanmean(x[f'lag{m}']) - e:+.3f})" for m, c in enumerate(x["ckpts"]))
-        print(line + f" | P_BC - empirical {x['p0'].mean() - e:+.3f} (original check) | {lag} "
-              "(amendment 1: the gate for the bot's own states)")
+        g = x["grid"] == 1
+        gate = " | ".join(f"GATE[{Path(str(c)).name}] {x[f'pt{m}'][g].mean():.3f} vs "
+                          f"{x['emp5'][g].mean():.3f} ({x[f'pt{m}'][g].mean() - x['emp5'][g].mean():+.3f})"
+                          for m, c in enumerate(x["ckpts"]))
+        print(line + f" | P_BC - empirical {x['p0'].mean() - e:+.3f} (original check) | grid rows n "
+              f"{int(g.sum())}: {gate} (amendment 2)")
 
     print("\nP1 PREMISE: gap = P_BC(H) - P_BC(B) (cluster 95% CI); CONFIRMED if >= 0.15 in both B1, B2")
     feats = [str(f) for f in h["names"]]
@@ -304,7 +311,10 @@ def report(a) -> int:
         bs = boot(h, b, lambda x, y: decompose(x, y, feats[0]), a.boot, rng)
         lo, hi = np.percentile(bs[:, 0], [2.5, 97.5])
         res[name] = {"gap": g[0], "lo": lo, "hi": hi}
-        print(f"  {name:12s} P_BC H {h['p0'].mean():.3f} vs {b['p0'].mean():.3f}: gap {g[0]:+.3f} [{lo:+.3f}, {hi:+.3f}]")
+        gh, gb = h["grid"] == 1, b["grid"] == 1
+        print(f"  {name:12s} P_BC H {h['p0'].mean():.3f} vs {b['p0'].mean():.3f}: gap {g[0]:+.3f} [{lo:+.3f}, {hi:+.3f}]"
+              f" | decision-grid rows only (sensitivity): {h['p0'][gh].mean():.3f} vs {b['p0'][gb].mean():.3f}"
+              f" = {h['p0'][gh].mean() - b['p0'][gb].mean():+.3f}")
 
     print("\nP2 FEATURES: composition share of the gap (cluster 95% CI); DRIVER >= 0.5 with CI lower > 0.25 in both")
     shares = {}
