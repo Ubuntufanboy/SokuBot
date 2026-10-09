@@ -42,6 +42,13 @@ is 0.0183 per threatened tick, i.e. hit within the next 5 ticks.
 
 ## What Cirno does over a threat (descriptive)
 
+> **ERRATUM (2026-10-09, found in review):** the behaviour tables below (free at r), the "where the
+> excess sits" table and the efficacy/choice split are wrong.
+> * A tick whose next tick was already the contact went to "other" with its outcome decided (848
+>   human blocks sat in a no-away bucket).
+> * Fixed in 56aebbd; corrected numbers follow in the "Corrected" section.
+> * The primary verdict, the control, the strata and the committed table are NOT affected.
+
 **Free at r**, over the next 5 ticks before any stun. Each cell is the share of free threatened
 ticks / the hit hazard:
 
