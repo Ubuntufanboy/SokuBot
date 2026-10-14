@@ -304,38 +304,235 @@ class AdaptiveTemp:
     .pol carries the temperature). Measured 10-13: on the 4 zoners T 0.5 won 57% of rounds vs 24%
     at T 1.0, while on melee COMs T 0.5 looked worse."""
 
+    FEATURES = ("proj", "far", "sep")
+
     def __init__(self, inner, t_low: float = 0.5, t_high: float = 1.0, threshold: float = 0.4,
-                 prior: float = 100.0, share0: float = 0.0):
+                 prior: float = 100.0, share0: float = 0.0, feature: str = "proj",
+                 far: float = 0.25):
+        """`feature`: proj = share of decisions with any live opponent projectile; far = share
+        with a live opponent projectile farther than `far` stage widths from me (ranged fire);
+        sep = mean distance between the characters (stage widths). Low T above `threshold`."""
         if not hasattr(inner, "pol"):
             raise ValueError("AdaptiveTemp wraps a PolicyAgent")
+        if feature not in self.FEATURES:
+            raise ValueError(f"feature must be one of {self.FEATURES}")
         self.inner, self.t_low, self.t_high, self.threshold = inner, t_low, t_high, threshold
-        self.prior, self.share0 = prior, share0
+        self.prior, self.share0, self.feature, self.far = prior, share0, feature, far
         self.n = self.k = 0
+        self.sums = {"proj": 0.0, "far": 0.0, "sep": 0.0}
         self._r = self._zero()
 
     @staticmethod
     def _zero() -> dict:
-        return {"decisions": 0, "low": 0, "opp_proj": 0}
+        return {"decisions": 0, "low": 0, "opp_proj": 0, "opp_far": 0, "sep_sum": 0.0}
 
     def reset(self) -> None:
         self.inner.reset()
         self._r = self._zero()
 
     def share(self) -> float:
-        return (self.k + self.prior * self.share0) / (self.n + self.prior)
+        """The running value of the chosen feature (shrunk toward share0 by the prior)."""
+        return (self.sums[self.feature] + self.prior * self.share0) / (self.n + self.prior)
 
     def act(self, t) -> np.ndarray:
         from sokubot.env.vscom import _PF
-        p = np.asarray(t.proj[1])
-        live = bool(((p[:, _PF["present"]] > 0) & (p[:, _PF["hb"]] > 0)).any())
+        p = np.asarray(t.proj[1], dtype=np.float64)
+        on = (p[:, _PF["present"]] > 0) & (p[:, _PF["hb"]] > 0)
+        live = bool(on.any())
+        far = bool((on & (np.hypot(p[:, _PF["dx"]], p[:, _PF["dy"]]) > self.far)).any())
+        sep = float(np.hypot(t.state[0, CH["dx"]], t.state[0, CH["dy"]]))
         self.n += 1; self.k += live
+        self.sums["proj"] += live; self.sums["far"] += far; self.sums["sep"] += sep
         low = self.share() > self.threshold
         self.inner.pol.temperature = self.t_low if low else self.t_high
         r = self._r
-        r["decisions"] += 1; r["low"] += low; r["opp_proj"] += live
+        r["decisions"] += 1; r["low"] += low; r["opp_proj"] += live; r["opp_far"] += far
+        r["sep_sum"] += sep
         return self.inner.act(t)
 
     def round_stats(self) -> dict:
-        d = {f"adapt_{k}": v for k, v in self._r.items()}
+        d = {f"adapt_{k}": (round(v, 3) if isinstance(v, float) else v) for k, v in self._r.items()}
         d["adapt_share"] = round(self.share(), 4)
         return _merge(_inner_stats(self.inner), d)
+
+
+class RangeTemp:
+    """State-dependent sharpness: temperature `t_far` while the characters are farther apart than
+    `dist` stage widths (ranged neutral, where a zoner fight happens), `t_near` otherwise. Read
+    from memory every decision; no opponent identity. Wraps a PolicyAgent (.pol)."""
+
+    def __init__(self, inner, t_far: float = 0.5, t_near: float = 1.0, dist: float = 0.3):
+        if not hasattr(inner, "pol"):
+            raise ValueError("RangeTemp wraps a PolicyAgent")
+        self.inner, self.t_far, self.t_near, self.dist = inner, t_far, t_near, dist
+        self._r = {"decisions": 0, "far": 0}
+
+    def reset(self) -> None:
+        self.inner.reset()
+        self._r = {"decisions": 0, "far": 0}
+
+    def act(self, t) -> np.ndarray:
+        far = float(np.hypot(t.state[0, CH["dx"]], t.state[0, CH["dy"]])) > self.dist
+        self.inner.pol.temperature = self.t_far if far else self.t_near
+        self._r["decisions"] += 1; self._r["far"] += far
+        return self.inner.act(t)
+
+    def round_stats(self) -> dict:
+        return _merge(_inner_stats(self.inner), {f"range_{k}": v for k, v in self._r.items()})
+
+
+def _conds(t) -> dict:
+    """Readable situation flags for TempRule (memory reads only, no opponent identity)."""
+    from sokubot.env.vscom import _PF, imminent_bullet
+    s = t.state
+    sep = float(np.hypot(s[0, CH["dx"]], s[0, CH["dy"]]))
+    hp0, hp1 = (float(h) / 10000.0 for h in t.hp)
+    p = np.asarray(t.proj[1], dtype=np.float64)
+    live = bool(((p[:, _PF["present"]] > 0) & (p[:, _PF["hb"]] > 0)).any())
+    a0, a1 = t.actions
+    return {
+        "far": sep > 0.3, "near": sep <= 0.3, "vfar": sep > 0.45, "close": sep < 0.15,
+        "air": s[0, CH["airborne"]] > 0, "oppair": s[1, CH["airborne"]] > 0,
+        "ahead": hp0 - hp1 > 0.15, "behind": hp1 - hp0 > 0.15, "low": hp0 < 0.3, "opplow": hp1 < 0.3,
+        "threat": bool(imminent_bullet(s, t.proj, 30.0)), "oppproj": live,
+        "oppatk": 300 <= a1 < 700, "oppfree": 0 <= a1 < 50, "oppstun": 50 <= a1 < 167,
+        "mestun": 50 <= a0 < 167, "lowspirit": s[0, CH["spirit"]] < 0.3, "else": True,
+    }
+
+
+class TempRule:
+    """A temperature program: `spec` = "cond:t_dir:t_btn,cond:t_dir:t_btn,...,else:t_dir:t_btn". The first
+    condition that holds this decision sets the policy's direction and button temperatures (see _conds
+    for the names; a leading '!' negates). Wraps a PolicyAgent (.pol). Counts how often each rule fired."""
+
+    def __init__(self, inner, spec: str):
+        if not hasattr(inner, "pol"):
+            raise ValueError("TempRule wraps a PolicyAgent")
+        self.inner, self.spec = inner, spec
+        self.rules = []
+        for part in spec.split(","):
+            c, td, tb = part.split(":")
+            self.rules.append((c.lstrip("!"), c.startswith("!"), float(td), float(tb)))
+        if self.rules[-1][0] != "else":
+            self.rules.append(("else", False, 1.0, 1.0))
+        self._r = {}
+
+    def reset(self) -> None:
+        self.inner.reset()
+        self._r = {}
+
+    def act(self, t) -> np.ndarray:
+        cs = _conds(t)
+        for name, neg, td, tb in self.rules:
+            if cs[name] != neg:
+                break
+        self.inner.pol.temperature, self.inner.pol.temperature_btn = td, tb
+        key = ("not_" if neg else "") + name
+        self._r[key] = self._r.get(key, 0) + 1
+        return self.inner.act(t)
+
+    def round_stats(self) -> dict:
+        return _merge(_inner_stats(self.inner), {f"trule_{k}": v for k, v in self._r.items()})
+
+
+class TempBandit:
+    """Adapts to the opponent across rounds: UCB1 over several TempRule programs (`specs` separated by
+    '|'). Each round plays one program; the reward is the HP difference at the round's last decision
+    (+1 for a clear win, -1 for a clear loss). Persists across rounds and matches of this agent."""
+
+    def __init__(self, inner, specs: str, c: float = 0.7):
+        self.inner = inner
+        self.arms = [TempRule(inner, s) for s in specs.split("|")]
+        self.n = [0] * len(self.arms); self.sum = [0.0] * len(self.arms)
+        self.c, self.cur, self.last = c, None, None
+        self._pick()
+
+    def _pick(self) -> None:
+        import math
+        tot = sum(self.n) + 1
+        best, arg = -1e9, 0
+        for i in range(len(self.arms)):
+            if self.n[i] == 0:
+                arg = i; break
+            u = self.sum[i] / self.n[i] + self.c * math.sqrt(math.log(tot) / self.n[i])
+            if u > best:
+                best, arg = u, i
+        self.cur = arg
+
+    def reset(self) -> None:
+        if self.last is not None:
+            hp0, hp1 = (float(h) / 10000.0 for h in self.last.hp)
+            self.n[self.cur] += 1; self.sum[self.cur] += hp0 - hp1
+        self.last = None
+        self.inner.reset()
+        self._pick()
+
+    def act(self, t) -> np.ndarray:
+        self.last = t
+        return self.arms[self.cur].act(t)
+
+    def round_stats(self) -> dict:
+        d = {f"bandit_n{i}": n for i, n in enumerate(self.n)}
+        d["bandit_cur"] = self.cur
+        return _merge(_inner_stats(self.inner), d)
+
+
+def _chunk(t, pattern, ticks: int) -> np.ndarray:
+    """A chunk from per-tick button sets; 'fwd'/'back' resolve toward/away from the opponent."""
+    fwd = "right" if t.state[0, CH["dx"]] > 0 else "left"
+    back = "left" if fwd == "right" else "right"
+    out = []
+    for k in range(ticks):
+        b = np.zeros(len(BUTTONS), bool)
+        for name in pattern[k % len(pattern)]:
+            b[_IDX[{"fwd": fwd, "back": back}.get(name, name)]] = True
+        out.append(_words(b))
+    return np.asarray(out, dtype=np.uint16)
+
+
+class Graze:
+    """General anti-zoning mechanics read from memory (sources: hisouten wiki Grazing/Controls):
+    - dash: grounded, free, a bullet due within `horizon` ticks and the opponent farther than
+      `min_sep` -> dash THROUGH it toward the opponent (dashes graze bullets) instead of whatever the
+      policy chose (often a jump, which cannot block during its startup);
+    - escape: in blockstun with spirit >= `min_spirit` while the opponent is attacking ->
+      border escape (D + back, twice) instead of holding guard through the pressure.
+    `mode`: dash, escape or both. Counts each override."""
+
+    def __init__(self, inner, mode: str = "both", horizon: float = 30.0, min_sep: float = 0.25,
+                 min_spirit: float = 0.3, cooldown: int = 4):
+        self.inner, self.mode, self.horizon, self.min_sep = inner, mode, horizon, min_sep
+        self.min_spirit, self.cooldown = min_spirit, cooldown
+        self.cd = 0
+        self._r = {"decisions": 0, "dash": 0, "escape": 0}
+        if hasattr(inner, "pol"):
+            self.pol = inner.pol
+
+    def reset(self) -> None:
+        self.inner.reset()
+        self.cd = 0
+        self._r = {"decisions": 0, "dash": 0, "escape": 0}
+
+    def act(self, t) -> np.ndarray:
+        from sokubot.env.vscom import imminent_bullet
+        words = self.inner.act(t)
+        self._r["decisions"] += 1
+        if self.cd > 0:
+            self.cd -= 1
+            return words
+        n = len(words)
+        s = t.state
+        a0, a1 = t.actions
+        if self.mode in ("dash", "both") and 0 <= a0 < FREE_MAX and s[0, CH["airborne"]] <= 0:
+            sep = float(np.hypot(s[0, CH["dx"]], s[0, CH["dy"]]))
+            if sep > self.min_sep and imminent_bullet(s, t.proj, self.horizon):
+                self._r["dash"] += 1; self.cd = self.cooldown
+                return _chunk(t, [["fwd"], [], ["fwd"], ["fwd"], ["fwd"]], n)
+        if self.mode in ("escape", "both") and 150 <= a0 <= 166 and 300 <= a1 < 700 \
+                and s[0, CH["spirit"]] >= self.min_spirit:
+            self._r["escape"] += 1; self.cd = self.cooldown * 2
+            return _chunk(t, [["back", "d"], ["back"], ["back", "d"], ["back"], ["back"]], n)
+        return words
+
+    def round_stats(self) -> dict:
+        return _merge(_inner_stats(self.inner), {f"graze_{k}": v for k, v in self._r.items()})

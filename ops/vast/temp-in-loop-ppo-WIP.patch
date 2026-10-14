@@ -1,0 +1,335 @@
+diff --git a/scripts/train_vscom_ppo.py b/scripts/train_vscom_ppo.py
+index 3af6074..76c5d79 100644
+--- a/scripts/train_vscom_ppo.py
++++ b/scripts/train_vscom_ppo.py
+@@ -156,12 +156,17 @@ def listen(hub: Hub, run_dir: Path, advertise: str = "") -> str:
+     return addr
+ 
+ 
+-def batch_from(segs: list[dict], critic: StateCritic, cfg: PPOConfig, dev: str) -> dict:
++def batch_from(segs: list[dict], critic: StateCritic, cfg: PPOConfig, dev: str,
++               temp_in_loop: bool = False) -> dict:
+     """Segments [B][T] -> flat PPO samples with GAE(lambda) and a true bootstrap."""
+     obs = torch.from_numpy(np.stack([s["obs"] for s in segs])).to(dev)          # [B,T,H,dim]
+     obs_last = torch.from_numpy(np.stack([s["obs_last"] for s in segs])).to(dev)
+     act = torch.from_numpy(np.stack([s["act"] for s in segs])).to(dev).float()
+     logp = torch.from_numpy(np.stack([s["logp"] for s in segs])).to(dev)
++    temp = None
++    if temp_in_loop:       # segments without temps (old actors) count as T = 1.0
++        temp = torch.from_numpy(np.stack([s.get("temp", np.ones(len(s["reward"]), np.float32))
++                                          for s in segs]).astype(np.float32)).to(dev)
+     reward = torch.from_numpy(np.stack([s["reward"] for s in segs])).to(dev)
+     terminal = torch.from_numpy(np.stack([s["terminal"] for s in segs])).to(dev)
+     B, T = reward.shape
+@@ -172,10 +177,13 @@ def batch_from(segs: list[dict], critic: StateCritic, cfg: PPOConfig, dev: str)
+                              terminal, cfg.gamma, cfg.lam)
+     adv = (ret - v).reshape(-1)
+     adv = (adv - adv.mean()) / adv.std().clamp(min=1e-6)
+-    return {"obs": obs.reshape(B * T, *obs.shape[2:]), "act": act.reshape(B * T, *act.shape[2:]),
+-            "side": torch.zeros(B * T, dtype=torch.long, device=dev),
+-            "ret": ret.reshape(-1), "adv": adv, "value": v.reshape(-1),
+-            "logp_old": logp.reshape(-1)}
++    out = {"obs": obs.reshape(B * T, *obs.shape[2:]), "act": act.reshape(B * T, *act.shape[2:]),
++           "side": torch.zeros(B * T, dtype=torch.long, device=dev),
++           "ret": ret.reshape(-1), "adv": adv, "value": v.reshape(-1),
++           "logp_old": logp.reshape(-1)}
++    if temp is not None:
++        out["temp"] = temp.reshape(-1)
++    return out
+ 
+ 
+ def summarize(rounds: list[dict]) -> dict:
+@@ -263,6 +271,12 @@ def main(argv: list[str] | None = None) -> int:
+     ap.add_argument("--advertise-host", default="",
+                     help="host or IP actors connect to (default: this host's name)")
+     ap.add_argument("--seed", type=int, default=0)
++    ap.add_argument("--temp-in-loop", action="store_true",
++                    help="temperature-in-the-loop: score every step (PPO ratio, entropy, KL to the "
++                         "reference, button rates) under the per-step temperature the actor sampled "
++                         "it at (segment['temp'], actors' --range-temp; missing = 1.0). The entropy "
++                         "floor is re-derived from the tempered policy (never carried over from a "
++                         "run trained at T=1)")
+     a = ap.parse_args(argv)
+     dev = a.device
+     a.run_dir.mkdir(parents=True, exist_ok=True)
+@@ -328,7 +342,7 @@ def main(argv: list[str] | None = None) -> int:
+                 g["lr"] = g["initial_lr"] = cfg.lr
+         else:
+             sched.load_state_dict(ck["sched"])
+-        if ent_floor is not None and ck.get("ent_floor"):
++        if ent_floor is not None and ck.get("ent_floor") and not (continuing and a.temp_in_loop):
+             ent_floor.log_alpha.data.copy_(ck["ent_floor"]["log_alpha"])
+             ent_floor.opt.load_state_dict(ck["ent_floor"]["opt"])
+             ent_floor.floor = ck["ent_floor"]["floor"]
+@@ -423,7 +437,10 @@ def main(argv: list[str] | None = None) -> int:
+             rc = 99
+             break
+         t0 = time.time()
+-        batch = batch_from(fresh, critic, cfg, dev)
++        batch = batch_from(fresh, critic, cfg, dev, a.temp_in_loop)
++        if not a.temp_in_loop and any("temp" in s for s in fresh):
++            print("WARNING: segments carry temperatures but --temp-in-loop is off: the PPO ratio "
++                  "would be off-policy", flush=True)
+         stats = ppo_update(policy, critic, opt, critic_opt, batch, cfg, reference, rng, sched,
+                            ent_alpha=float(ent_floor.alpha) if ent_floor else 0.0,
+                            button_floor=btn_floor, update_actor=version >= a.critic_warmup)
+@@ -433,8 +450,13 @@ def main(argv: list[str] | None = None) -> int:
+             stats.update({f"ent_{k}": v for k, v in ent_floor.update(stats["entropy"]).items()})
+         if btn_floor is not None and stats.get("samples"):
+             with torch.no_grad():
+-                _, _, rates_now = policy.log_prob_of(batch["obs"], batch["side"], batch["act"],
+-                                                     return_rates=True)
++                if "temp" in batch:
++                    policy.temperature = batch["temp"][:, None, None]
++                try:
++                    _, _, rates_now = policy.log_prob_of(batch["obs"], batch["side"], batch["act"],
++                                                         return_rates=True)
++                finally:
++                    policy.temperature = 1.0
+             stats.update(btn_floor.update(rates_now))
+         version += 1
+         hub.publish(version, policy)
+@@ -474,6 +496,8 @@ def main(argv: list[str] | None = None) -> int:
+                "update_s": now - t0, "dropped_segments": dropped,
+                "lag_mean": float(np.mean(lag)), "lag_max": int(max(lag)),
+                "actors": len(hub.actors), "reward_mean": float(batch["ret"].mean()),
++               **({"temp_lt1_frac": float((batch["temp"] < 1.0).float().mean()),
++                   "temp_mean": float(batch["temp"].mean())} if "temp" in batch else {}),
+                "lr": opt.param_groups[0]["lr"],
+                "recent": recent, "elapsed_h": (now - t_start) / 3600, **cur_rec,
+                **{f"{k}_per_dec": v / max(n, 1) for k, v in seg_stats.items()},
+diff --git a/scripts/vscom_actor.py b/scripts/vscom_actor.py
+index 748392f..8dd0a82 100644
+--- a/scripts/vscom_actor.py
++++ b/scripts/vscom_actor.py
+@@ -164,13 +164,13 @@ def observe(obs: StateObs, win: Window, t) -> np.ndarray:
+         return obs(torch.from_numpy(s)[None], torch.from_numpy(p)[None], side, x)[0].numpy()
+ 
+ 
+-def sample(pol: SokuPolicy, o: np.ndarray, sigma: float, gen: torch.Generator):
++def sample(pol: SokuPolicy, o: np.ndarray, sigma: float, gen: torch.Generator, temp=None):
+     """-> (executed action [ticks, 10] uint8, its log-probability under `pol`). The EXECUTED,
+     jittered chunk is what is scored, exactly as the simulator arena scores it."""
+     side = torch.zeros(1, dtype=torch.long)
+     x = torch.from_numpy(o)[None]
+     with torch.no_grad():
+-        act, lp = pol.act_and_score(x, side, sigma, generator=gen)
++        act, lp = pol.act_and_score(x, side, sigma, generator=gen, temp=temp)
+     return act[0].numpy().astype(np.uint8), float(lp[0])
+ 
+ 
+@@ -191,8 +191,16 @@ class _Fixed:
+         return self.words
+ 
+ 
++def range_temp_for(t, rt: tuple[float, float, float]) -> float:
++    """rules.RangeTemp's rule for one tick: t_far while the characters are farther apart than
++    `dist` (hypot of the P1-relative dx, dy), else t_near."""
++    from sokubot.data.state import CH
++    t_far, t_near, dist = rt
++    return t_far if float(np.hypot(t.state[0, CH["dx"]], t.state[0, CH["dy"]])) > dist else t_near
++
++
+ def play_game(k: int, client: LearnerClient, make_game, seed: int, stats: dict,
+-              probe: bool = False, rules=None) -> None:
++              probe: bool = False, rules=None, range_temp=None) -> None:
+     """One game slot: launch, play rounds into segments until told to stop, relaunch on failure.
+ 
+     `make_game(k, level)` launches at a COM difficulty. Under a curriculum the learner moves the
+@@ -238,7 +246,11 @@ def play_game(k: int, client: LearnerClient, make_game, seed: int, stats: dict,
+                 o = observe(client.obs, win, t)
+                 while True:
+                     version, pol = client.current
+-                    act, lp = sample(pol, o, meta["jitter_sigma"], gen)
++                    temp = range_temp_for(t, range_temp) if range_temp else None
++                    act, lp = sample(pol, o, meta["jitter_sigma"], gen, temp)
++                    if temp is not None:
++                        stats["temp_steps"] += 1
++                        stats["temp_far"] += temp < 1.0
+                     words = buttons_to_words(act)
+                     if ruled:      # rules override what is PLAYED; the sampled act is what is logged
+                         fixed.words = words
+@@ -260,7 +272,7 @@ def play_game(k: int, client: LearnerClient, make_game, seed: int, stats: dict,
+                     else:
+                         o_next = observe(client.obs, win, t2)
+                     builder.add(o, act, lp, t.state, t2.state, joint_from_words(t2.words),
+-                                out, terminal, version)
++                                out, terminal, version, temp)
+                     if builder.full():
+                         client.put(builder.pop(o_next))
+                     stats["decisions"] += 1
+@@ -318,6 +330,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+     ap.add_argument("--rules-spells", action="store_true")
+     ap.add_argument("--rules-release", type=int, default=2)
+     ap.add_argument("--rules-low-guard", action="store_true")
++    ap.add_argument("--range-temp", default="",
++                    help="T_FAR,T_NEAR,DIST: temperature-in-the-loop (as rules.RangeTemp, e.g. "
++                         "0.5,1.0,0.3). The actor SAMPLES with that per-step temperature and records "
++                         "it in the segment; the learner must run --temp-in-loop to score with it")
+     ap.add_argument("--rules-chars", default="", help="comma-separated COM character ids")
+     return ap.parse_args(argv)
+ 
+@@ -371,12 +387,18 @@ def main(argv: list[str] | None = None) -> int:
+                               spells=a.rules_spells, release=a.rules_release,
+                               low_guard=a.rules_low_guard, chars=rch)
+ 
+-    stats = {"decisions": 0, "rounds": 0, "failures": 0}
++    range_temp = None
++    if a.range_temp:
++        range_temp = tuple(float(x) for x in a.range_temp.split(","))
++        if len(range_temp) != 3 or min(range_temp) <= 0:
++            raise SystemExit("--range-temp wants T_FAR,T_NEAR,DIST with T > 0")
++    stats = {"decisions": 0, "rounds": 0, "failures": 0, "temp_steps": 0, "temp_far": 0}
+     threads = []
+     for k in range(a.games):
+         # One probe game per actor task: process 0's first game (game_offset 0, slot 0).
+         th = threading.Thread(target=play_game, args=(k, client, make_game, a.seed, stats),
+-                              kwargs={"probe": a.game_offset + k == 0, "rules": rules}, daemon=True)
++                              kwargs={"probe": a.game_offset + k == 0, "rules": rules,
++                                       "range_temp": range_temp}, daemon=True)
+         th.start()
+         threads.append(th)
+         time.sleep(2.0)
+@@ -386,7 +408,9 @@ def main(argv: list[str] | None = None) -> int:
+         d = stats["decisions"]
+         print(f"[{actor_id}] {d:,} decisions ({(d - last) / 60:.0f}/s), {stats['rounds']} rounds, "
+               f"{client.sent} segments sent, {client.dropped} dropped, "
+-              f"{stats['failures']} game failures, weights v{client.current[0]}", flush=True)
++              f"{stats['failures']} game failures, weights v{client.current[0]}"
++              + (f", T<1 on {stats['temp_far'] / max(1, stats['temp_steps']):.0%} of steps"
++                 if range_temp else ""), flush=True)
+         last = d
+         if a.stop_after_hours and time.time() - t0 > a.stop_after_hours * 3600:
+             client.stop.set()
+diff --git a/sokubot/rl/policy.py b/sokubot/rl/policy.py
+index e4ec554..e0b28e2 100644
+--- a/sokubot/rl/policy.py
++++ b/sokubot/rl/policy.py
+@@ -174,12 +174,17 @@ class SokuPolicy(nn.Module):
+     temperature = 1.0
+     temperature_btn = None      # buttons only; None = same as `temperature` (vscom_play --temperature-btn)
+ 
+-    def distributions(self, z_hist: torch.Tensor, side: torch.Tensor):
++    def distributions(self, z_hist: torch.Tensor, side: torch.Tensor, temp=None):
++        """`temp` (optional): a temperature for THIS call only, a float or a tensor broadcastable
++        to the [B, ticks, K] logits (e.g. [B, 1, 1], one per row); it overrides `self.temperature`
++        for the directions and the buttons alike. A per-row tensor in `self.temperature` works the
++        same way (temperature-in-the-loop PPO sets it around the learner's forward)."""
+         lr, ud, btn = self.logits(z_hist, side)
+-        if self.temperature != 1.0:
+-            lr, ud = lr / self.temperature, ud / self.temperature
+-        t_btn = self.temperature if self.temperature_btn is None else self.temperature_btn
+-        if t_btn != 1.0:
++        t = self.temperature if temp is None else temp
++        if torch.is_tensor(t) or t != 1.0:
++            lr, ud = lr / t, ud / t
++        t_btn = t if (temp is not None or self.temperature_btn is None) else self.temperature_btn
++        if torch.is_tensor(t_btn) or t_btn != 1.0:
+             btn = btn / t_btn
+         return (torch.distributions.Categorical(logits=lr),
+                 torch.distributions.Categorical(logits=ud),
+@@ -289,14 +294,14 @@ class SokuPolicy(nn.Module):
+         return lp, ent
+ 
+     def act_and_score(self, z_hist: torch.Tensor, side: torch.Tensor, sigma_frames: float,
+-                      generator: torch.Generator | None = None):
++                      generator: torch.Generator | None = None, temp=None):
+         """Sample, jitter, and score the EXECUTED chunk, from one forward pass.
+ 
+         The same three steps as `forward` + `jitter_actions` + `log_prob_of`, which an actor in
+         the real game pays per decision under one interpreter lock; the second forward was half
+         of it. Returns (executed actions [B, ticks, 10], their log-prob [B]).
+         """
+-        dists = self.distributions(z_hist, side)
++        dists = self.distributions(z_hist, side, temp)
+         d_lr, d_ud, d_btn = dists
+         act = self._assemble(d_lr.sample(), d_ud.sample(), d_btn.sample())
+         act = jitter_actions(act, sigma_frames, generator=generator)
+diff --git a/sokubot/rl/ppo.py b/sokubot/rl/ppo.py
+index 459b67a..82f1595 100644
+--- a/sokubot/rl/ppo.py
++++ b/sokubot/rl/ppo.py
+@@ -236,11 +236,22 @@ def ppo_update(policy: SokuPolicy, critic: StateCritic, opt, critic_opt, batch:
+         # The real-game trainer's actors act with weights a few updates behind the learner, so
+         # re-scoring under the current policy would put every ratio at 1 and hide the staleness.
+         # The simulator trainers are on-policy and leave it out.
+-        if "logp_old" in batch:
+-            old_logp = batch["logp_old"]
+-        else:
+-            old_logp, _ = policy.log_prob_of(batch["obs"], batch["side"], batch["act"])
+-        ref_logp, _ = reference.log_prob_of(batch["obs"], batch["side"], batch["act"])
++        # Temperature-in-the-loop: batch["temp"] [N] is the temperature each step was SAMPLED at.
++        # Every score below (policy, reference, and the minibatch loss) divides the logits by it,
++        # so the ratio, the entropy, the KLs and the button rates are those of the tempered
++        # policy the actors played. Absent: the plain policy, as before.
++        temp = batch.get("temp")
++        tcol = None if temp is None else temp[:, None, None]
++        if tcol is not None:
++            policy.temperature = reference.temperature = tcol
++        try:
++            if "logp_old" in batch:
++                old_logp = batch["logp_old"]
++            else:
++                old_logp, _ = policy.log_prob_of(batch["obs"], batch["side"], batch["act"])
++            ref_logp, _ = reference.log_prob_of(batch["obs"], batch["side"], batch["act"])
++        finally:
++            policy.temperature = reference.temperature = 1.0
+     mb = max(1, N // max(1, cfg.minibatches))
+     agg: dict[str, list] = {}
+     epochs_run = skipped = 0
+@@ -255,9 +266,14 @@ def ppo_update(policy: SokuPolicy, critic: StateCritic, opt, critic_opt, batch:
+                     "mine": batch["act"][idx][:, None],
+                     "alive": torch.ones(n, 1, device=idx.device)}
+             if update_actor:
+-                loss, st = grpo_loss(policy, traj, batch["adv"][idx][:, None],
+-                                     old_logp[idx][:, None], cfg, ref_logp[idx][:, None],
+-                                     ent_alpha=ent_alpha, button_floor=button_floor)
++                if tcol is not None:
++                    policy.temperature = tcol[idx]
++                try:
++                    loss, st = grpo_loss(policy, traj, batch["adv"][idx][:, None],
++                                         old_logp[idx][:, None], cfg, ref_logp[idx][:, None],
++                                         ent_alpha=ent_alpha, button_floor=button_floor)
++                finally:
++                    policy.temperature = 1.0
+                 opt.zero_grad(set_to_none=True)
+                 loss.backward()
+                 gn = torch.nn.utils.clip_grad_norm_(policy.parameters(), cfg.grad_clip)
+diff --git a/sokubot/rl/real_ppo.py b/sokubot/rl/real_ppo.py
+index 4c251a5..e6b9b32 100644
+--- a/sokubot/rl/real_ppo.py
++++ b/sokubot/rl/real_ppo.py
+@@ -140,12 +140,13 @@ class SegmentBuilder:
+ 
+     def _clear(self) -> None:
+         self.obs, self.act, self.logp, self.terminal, self.version = [], [], [], [], []
++        self.temp: list = []
+         self.s0, self.s1, self.joint, self.outcome = [], [], [], []
+         self.rounds: list[dict] = []
+ 
+     def add(self, obs: np.ndarray, act: np.ndarray, logp: float, s0: np.ndarray,
+             s1: np.ndarray, joint: np.ndarray, outcome: float, terminal: bool,
+-            version: int) -> None:
++            version: int, temp: float | None = None) -> None:
+         """One decision. The reward is computed at `pop`, for the whole segment in one batch:
+         every term of compute_rewards over s0 -> s1 under `joint`, plus `outcome` (from the
+         score, nonzero only on a round's last step)."""
+@@ -158,6 +159,7 @@ class SegmentBuilder:
+         self.outcome.append(outcome)
+         self.terminal.append(terminal)
+         self.version.append(version)
++        self.temp.append(temp)       # the sampling temperature the actor used (None: not recorded)
+ 
+     def full(self) -> bool:
+         return len(self.obs) >= self.length
+@@ -175,6 +177,10 @@ class SegmentBuilder:
+                "obs_last": obs_last.astype(np.float32),               # [H, dim]
+                "rounds": self.rounds,
+                "stats": segment_stats(s0, s1, self.cfg)}
++        if any(t is not None for t in self.temp):
++            # temperature-in-the-loop: the per-step temperature `logp` was computed under; the
++            # learner must score with the same one. Absent in old segments = 1.0 everywhere.
++            seg["temp"] = np.asarray([1.0 if t is None else t for t in self.temp], np.float32)
+         self._clear()
+         return seg
+ 

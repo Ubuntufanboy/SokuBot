@@ -161,9 +161,24 @@ def make_agent(a, k: int):
     agent = _make_agent(a, k)
     if a.adapt_temp:      # innermost: it sets the PolicyAgent's temperature before every decision
         from sokubot.env.rules import AdaptiveTemp
-        lo, hi, thr = (float(x) for x in a.adapt_temp.split(","))
-        agent = AdaptiveTemp(agent, t_low=lo, t_high=hi, threshold=thr)
+        parts = a.adapt_temp.split(",")
+        lo, hi, thr = (float(x) for x in parts[:3])
+        agent = AdaptiveTemp(agent, t_low=lo, t_high=hi, threshold=thr,
+                             feature=parts[3] if len(parts) > 3 else "proj")
+    if a.temp_rule:       # innermost: a temperature program over readable situations
+        from sokubot.env.rules import TempRule
+        agent = TempRule(agent, a.temp_rule)
+    if a.temp_bandit:     # adapts across rounds: UCB over temperature programs
+        from sokubot.env.rules import TempBandit
+        agent = TempBandit(agent, a.temp_bandit)
+    if a.range_temp:      # innermost too: sets the temperature from the current distance
+        from sokubot.env.rules import RangeTemp
+        tf, tn, dist = (float(x) for x in a.range_temp.split(","))
+        agent = RangeTemp(agent, t_far=tf, t_near=tn, dist=dist)
     # The rule layers wrap the bare agent; the oracle and the second chair wrap the result.
+    if a.graze:           # general anti-zoning overrides: dash through bullets / border escape
+        from sokubot.env.rules import Graze
+        agent = Graze(agent, mode=a.graze)
     agent = with_rules(agent, a.rules, horizon=a.rules_horizon, reach=a.rules_reach,
                        spells=a.rules_spells, release=a.rules_release,
                        low_guard=a.rules_low_guard, chars=a.rules_chars)
@@ -180,6 +195,11 @@ def make_agent(a, k: int):
 
 
 def _make_agent(a, k: int):
+    if a.agent == "policy" and a.ensemble:
+        from sokubot.env.vscom import EnsembleAgent
+        return EnsembleAgent(a.policy, [Path(x) for x in a.ensemble.split(",") if x],
+                             sample=not a.greedy, couple=a.couple, sticky=a.sticky,
+                             temperature=a.temperature, temperature_btn=a.temperature_btn)
     if a.agent == "policy":
         return PolicyAgent(a.policy, sample=not a.greedy, couple=a.couple, sticky=a.sticky,
                            temperature=a.temperature, temperature_btn=a.temperature_btn)
@@ -327,6 +347,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--combo-reach", type=float, default=0.15,
                     help="combo: the opponent must be within this many stage widths (|dx|)")
     ap.add_argument("--policy", type=Path, help="a train_state_ppo / train_state_grpo policy.pt")
+    ap.add_argument("--ensemble", default="",
+                    help="comma-separated extra policy.pt files: logits of --policy and these are "
+                    "averaged per decision (vscom.EnsembleAgent); temperature applies after")
     ap.add_argument("--greedy", action="store_true", help="most likely action, not a sample")
     ap.add_argument("--couple", choices=("none", "all", "dir", "btn"), default="none",
                     help="probe: one uniform per chunk shared by its ticks, for the directions, the "
@@ -349,9 +372,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--temperature", type=float, default=1.0,
                     help="probe: divide the policy's logits by T (<1 sharper, >1 flatter); "
                     "SokuPolicy.temperature")
+    ap.add_argument("--graze", default="", choices=("", "dash", "escape", "both"),
+                    help="rules.Graze: dash through incoming bullets at range / border-escape blockstun")
+    ap.add_argument("--temp-rule", default="",
+                    help="cond:T_DIR:T_BTN,...,else:T_DIR:T_BTN (rules.TempRule; conds in rules._conds)")
+    ap.add_argument("--temp-bandit", default="",
+                    help="TempRule specs separated by | : UCB across rounds (rules.TempBandit)")
+    ap.add_argument("--range-temp", default="",
+                    help="T_FAR,T_NEAR,DIST: temperature T_FAR while the characters are more than DIST "
+                    "stage widths apart, else T_NEAR (rules.RangeTemp)")
     ap.add_argument("--adapt-temp", default="",
-                    help="T_LOW,T_HIGH,SHARE: play at T_LOW while the opponent has a live projectile on "
-                    "more than SHARE of decisions so far (rules.AdaptiveTemp), else T_HIGH")
+                    help="T_LOW,T_HIGH,THR[,FEATURE]: play at T_LOW while the running FEATURE (proj: share of "
+                    "decisions with a live opponent projectile; far: same, projectile > 0.25 away; sep: mean "
+                    "character distance) exceeds THR (rules.AdaptiveTemp), else T_HIGH")
     ap.add_argument("--temperature-btn", type=float, default=None,
                     help="probe: a separate T for the button logits only (default: --temperature)")
     ap.add_argument("--rules", choices=("none", "safecommit", "holdguard", "both", "strict", "strictboth"), default="none",

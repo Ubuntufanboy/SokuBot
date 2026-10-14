@@ -311,8 +311,8 @@ class PolicyAgent:
         self._u = fresh
         return tuple(u.to(self.device) for u in fresh)
 
-    @torch.no_grad()
-    def act(self, t: Tick) -> np.ndarray:
+    def _observe(self, t: Tick):
+        """Push this tick into the history window; return (obs, side tensor)."""
         self._s.append(t.state)
         self._p.append(t.proj[:, :self.slots])
         pad = self.H - len(self._s)
@@ -331,12 +331,46 @@ class PolicyAgent:
             x = x.to(self.device)
         o = self.obs(torch.from_numpy(s)[None].to(self.device),
                      torch.from_numpy(p)[None].to(self.device), sd, x)
+        return o, sd
+
+    @torch.no_grad()
+    def act(self, t: Tick) -> np.ndarray:
+        o, sd = self._observe(t)
         if self.sticky:
             act = self.pol.from_uniforms(o, sd, *self._uniforms())[0].cpu().numpy()
         else:
             act = self.pol(o, sd, sample=self.sample,
                            couple=self.couple).actions[0].cpu().numpy()      # [ticks, 10]
         return buttons_to_words(act)
+
+
+class EnsembleAgent(PolicyAgent):
+    """N policies blended per decision: the head logits (lr, ud, buttons) are AVERAGED over the
+    models on the same observation, then the first model's SokuPolicy applies its temperature and
+    samples as usual. Each member keeps its own history window (and obs spec). `.pol` is the first
+    model's policy, so TempRule / RangeTemp keep working: temperature acts after the averaging."""
+
+    def __init__(self, path: Path, others, **kw):
+        super().__init__(path, **kw)
+        self.members = [PolicyAgent(p, device=self.device, side=self.side) for p in others]
+        self._obs_extra: list = []
+        first_logits = type(self.pol).logits.__get__(self.pol)
+
+        def blended(z, side):
+            outs = [first_logits(z, side)] + [m.pol.logits(o, side)
+                                              for m, o in zip(self.members, self._obs_extra)]
+            return tuple(torch.stack(c).mean(0) for c in zip(*outs))
+        self.pol.logits = blended
+
+    def reset(self) -> None:
+        super().reset()
+        for m in getattr(self, "members", []):
+            m.reset()
+
+    @torch.no_grad()
+    def act(self, t: Tick) -> np.ndarray:
+        self._obs_extra = [m._observe(t)[0] for m in self.members]
+        return super().act(t)
 
 
 # ---------------------------------------------------------------------------------------------
