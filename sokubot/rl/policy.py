@@ -168,8 +168,19 @@ class SokuPolicy(nn.Module):
             o = L * torch.tanh(o / L)
         return o[..., :3], o[..., 3:6], o[..., 6:]
 
+    # Evaluation probe, never used in training: every logit is divided by this before the
+    # distributions are built, so <1 sharpens the policy and >1 flattens it (vscom_play
+    # --temperature). 1.0 changes nothing, bit for bit.
+    temperature = 1.0
+    temperature_btn = None      # buttons only; None = same as `temperature` (vscom_play --temperature-btn)
+
     def distributions(self, z_hist: torch.Tensor, side: torch.Tensor):
         lr, ud, btn = self.logits(z_hist, side)
+        if self.temperature != 1.0:
+            lr, ud = lr / self.temperature, ud / self.temperature
+        t_btn = self.temperature if self.temperature_btn is None else self.temperature_btn
+        if t_btn != 1.0:
+            btn = btn / t_btn
         return (torch.distributions.Categorical(logits=lr),
                 torch.distributions.Categorical(logits=ud),
                 torch.distributions.Bernoulli(logits=btn))

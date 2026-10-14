@@ -273,14 +273,24 @@ class PolicyAgent:
     """
 
     def __init__(self, path: Path, device: str = "cpu", sample: bool = True, side: int = 0,
-                 couple: str = "none", sticky: float = 0.0):
+                 couple: str = "none", sticky: float = 0.0, temperature: float = 1.0,
+                 temperature_btn: float | None = None):
         """`couple`: SokuPolicy.forward's probe. `sticky` (needs couple="all"): each chunk keeps
         the previous chunk's uniform, per axis and per button, with this probability, so a hold
-        lasts 1 / (1 - sticky) chunks on average instead of one; reset every round."""
+        lasts 1 / (1 - sticky) chunks on average instead of one; reset every round.
+        `temperature`: SokuPolicy.temperature, a divisor on every logit (<1 sharper, >1 flatter)."""
         from sokubot.rl.policy_io import load_agent
         if sticky and (couple != "all" or not sample or not 0.0 < sticky < 1.0):
             raise ValueError("sticky needs couple='all', sampling, and 0 < sticky < 1")
         self.pol, self.obs, self.H, self.ticks, self.slots, self.meta = load_agent(path, device)
+        if temperature != 1.0:
+            if temperature <= 0 or not hasattr(type(self.pol), "temperature"):
+                raise ValueError("temperature needs T > 0 and a SokuPolicy")
+            self.pol.temperature = temperature
+        if temperature_btn is not None:
+            if temperature_btn <= 0 or not hasattr(type(self.pol), "temperature_btn"):
+                raise ValueError("temperature_btn needs T > 0 and a SokuPolicy")
+            self.pol.temperature_btn = temperature_btn
         self.device, self.sample, self.side, self.couple = device, sample, side, couple
         self.sticky = sticky
         self.reset()
@@ -411,7 +421,8 @@ class GuardOverride:
         return np.repeat(buttons_to_words(btn)[None], self.ticks)
 
     def round_stats(self) -> dict:
-        return dict(self._n)
+        inner = self.inner.round_stats() if hasattr(self.inner, "round_stats") else {}
+        return {**inner, **self._n}      # wrapped rules' counters ride along
 
 
 class TwoChairs:

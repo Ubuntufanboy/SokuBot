@@ -34,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from sokubot.env.vscom import (MATCH_OVER, GuardOverride, NeutralAgent, PolicyAgent, RandomAgent,
                                TurtleAgent, TwoChairs, VsComEnv, VsComGame)
+from sokubot.env.rules import with_rules
 
 CIRNO = 16
 
@@ -158,6 +159,17 @@ def game_for(k: int, a, replays: Path) -> VsComGame:
 
 def make_agent(a, k: int):
     agent = _make_agent(a, k)
+    if a.adapt_temp:      # innermost: it sets the PolicyAgent's temperature before every decision
+        from sokubot.env.rules import AdaptiveTemp
+        lo, hi, thr = (float(x) for x in a.adapt_temp.split(","))
+        agent = AdaptiveTemp(agent, t_low=lo, t_high=hi, threshold=thr)
+    # The rule layers wrap the bare agent; the oracle and the second chair wrap the result.
+    agent = with_rules(agent, a.rules, horizon=a.rules_horizon, reach=a.rules_reach,
+                       spells=a.rules_spells, release=a.rules_release,
+                       low_guard=a.rules_low_guard, chars=a.rules_chars)
+    if a.combo:
+        from sokubot.env.macro import ComboAgent
+        agent = ComboAgent(agent, a.combo, reach=a.combo_reach)
     if a.guard != "none":
         agent = GuardOverride(agent, horizon=a.guard_horizon, bullets=True,
                               close=a.guard == "all", spells=a.guard == "all")
@@ -169,7 +181,14 @@ def make_agent(a, k: int):
 
 def _make_agent(a, k: int):
     if a.agent == "policy":
-        return PolicyAgent(a.policy, sample=not a.greedy, couple=a.couple, sticky=a.sticky)
+        return PolicyAgent(a.policy, sample=not a.greedy, couple=a.couple, sticky=a.sticky,
+                           temperature=a.temperature, temperature_btn=a.temperature_btn)
+    if a.agent == "macro":
+        from sokubot.env.macro import MacroAgent, load_macros
+        spec = a.macro
+        if a.macro_name:
+            spec = load_macros(a.macro_file)[a.macro_name]
+        return MacroAgent(spec, seed=a.seed * 1000 + k)
     if a.agent == "random":
         return RandomAgent(rate=a.random_rate, seed=a.seed * 1000 + k)
     if a.agent in ("turtle", "turtle-low"):
@@ -268,9 +287,12 @@ def play(k: int, a, replays: Path, tally: Tally, errors: list) -> None:
                     t = env.step(agent.act(t))
                     n += 1
                 won = t.score[0] > start[0]
+                # winner: 1 P1, 2 the COM, 0 neither (time-out/draw); ticks = decisions x link.ticks
+                winner = 1 if won else 2 if t.score[1] > start[1] else 0
                 rec = {"game": k, "opponent": t.chars[1], "cards": list(link.match[3:5]),
                        "round": t.round, "won": bool(won), "p1_hp": t.hp_frac[0],
-                       "p2_hp": t.hp_frac[1], "decisions": n, "seconds": time.monotonic() - t0,
+                       "p2_hp": t.hp_frac[1], "hp_raw": list(t.hp), "winner": winner,
+                       "decisions": n, "ticks": n * link.ticks, "seconds": time.monotonic() - t0,
                        "match_state": t.match_state, "score": list(t.score)}
                 if hasattr(agent, "round_stats"):
                     rec["agent_stats"] = agent.round_stats()
@@ -293,9 +315,17 @@ def play(k: int, a, replays: Path, tally: Tally, errors: list) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--agent", choices=("policy", "neutral", "random", "turtle", "turtle-low"),
+    ap.add_argument("--agent", choices=("policy", "neutral", "random", "turtle", "turtle-low", "macro"),
                     default="policy", help="turtle: hold away every tick (pure blocking); "
                     "turtle-low: hold down-away")
+    ap.add_argument("--macro", default="", help="macro agent: a spec (sokubot/env/macro.py grammar)")
+    ap.add_argument("--macro-file", type=Path, default=Path(__file__).resolve().parents[1] / "macros/library.txt",
+                    help="macro agent: file of `name: spec` lines")
+    ap.add_argument("--macro-name", default="", help="macro agent: use this named macro of --macro-file")
+    ap.add_argument("--combo", default="", help="hybrid: after a confirmed hit, play this combo "
+                    "(preset name bnb|short, or a macro spec) then hand back; sokubot/env/macro.py")
+    ap.add_argument("--combo-reach", type=float, default=0.15,
+                    help="combo: the opponent must be within this many stage widths (|dx|)")
     ap.add_argument("--policy", type=Path, help="a train_state_ppo / train_state_grpo policy.pt")
     ap.add_argument("--greedy", action="store_true", help="most likely action, not a sample")
     ap.add_argument("--couple", choices=("none", "all", "dir", "btn"), default="none",
@@ -316,6 +346,31 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sticky", type=float, default=0.0,
                     help="probe, with --couple all: keep the last chunk's uniforms with this "
                     "probability, so holds span 1/(1-p) chunks; see vscom.PolicyAgent")
+    ap.add_argument("--temperature", type=float, default=1.0,
+                    help="probe: divide the policy's logits by T (<1 sharper, >1 flatter); "
+                    "SokuPolicy.temperature")
+    ap.add_argument("--adapt-temp", default="",
+                    help="T_LOW,T_HIGH,SHARE: play at T_LOW while the opponent has a live projectile on "
+                    "more than SHARE of decisions so far (rules.AdaptiveTemp), else T_HIGH")
+    ap.add_argument("--temperature-btn", type=float, default=None,
+                    help="probe: a separate T for the button logits only (default: --temperature)")
+    ap.add_argument("--rules", choices=("none", "safecommit", "holdguard", "both", "strict", "strictboth"), default="none",
+                    help="inference-time rule layers (sokubot/env/rules.py): safecommit vetoes a "
+                    "chunk that STARTS a commitment (attack, dash, jump, spell) under threat in "
+                    "favour of a guard; holdguard keeps a guard up while the threat lasts")
+    ap.add_argument("--rules-horizon", type=float, default=30.0,
+                    help="rules: a bullet due within this many ticks is a threat")
+    ap.add_argument("--rules-reach", type=float, default=0.3,
+                    help="rules: the COM attacking within this many stage widths is a threat")
+    ap.add_argument("--rules-spells", action="store_true", help="rules: a COM spell card is a threat")
+    ap.add_argument("--rules-release", type=int, default=2,
+                    help="rules: holdguard stays up this many threat-free decisions")
+    ap.add_argument("--rules-low-guard", action="store_true",
+                    help="rules: always guard crouching (down+away); default: only against known "
+                    "low normals")
+    ap.add_argument("--rules-chars", default="",
+                    help="rules: comma-separated COM character ids to apply them to (4 Patchouli, "
+                    "7 Yuyuko, 8 Yukari, 10 Reisen); empty: all")
     ap.add_argument("--random-rate", type=float, default=0.1)
     ap.add_argument("--games", type=int, default=4)
     ap.add_argument("--matches", type=int, default=20)
@@ -351,8 +406,21 @@ def main(argv: list[str] | None = None) -> int:
                     help="node-local scratch for the Wine prefixes")
     ap.add_argument("--out", type=Path, default=None, help="summary JSON (+ .rounds.jsonl)")
     a = ap.parse_args(argv)
+    a.rules_chars = tuple(int(c) for c in a.rules_chars.split(",") if c.strip())
     if a.agent == "policy" and a.policy is None:
         ap.error("--agent policy needs --policy")
+    if a.combo:
+        from sokubot.env.macro import COMBOS, MacroError, parse_macro
+        try:
+            parse_macro(COMBOS.get(a.combo, a.combo))
+        except MacroError as e:
+            ap.error(f"--combo: {e}")
+    if a.agent == "macro":
+        from sokubot.env.macro import MacroError, load_macros, parse_macro
+        try:
+            parse_macro(load_macros(a.macro_file)[a.macro_name] if a.macro_name else a.macro)
+        except (MacroError, KeyError, OSError) as e:
+            ap.error(f"--agent macro: {type(e).__name__}: {e}")
     if (a.p2_policy or a.p2_deck_cards) and not a.versus:
         ap.error("--p2-policy / --p2-deck-cards are for --versus (vs COM, P2 is the COM)")
     if a.versus and a.p2_char < 0:
@@ -366,7 +434,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.out:
         a.out.parent.mkdir(parents=True, exist_ok=True)
 
-    print(f"vs COM: {a.agent}{' ' + str(a.policy) if a.policy else ''} | level {a.level} | "
+    print(f"vs COM: {a.agent}{' ' + str(a.policy) if a.policy else ''}{' ' + (a.macro_name or a.macro) if a.agent == 'macro' else ''} | level {a.level} | "
           f"P1 char {a.p1_char} vs {'P2 ' + str(a.p2_policy) if a.versus else 'COM'} char"
           f" {a.p2_char} | {a.games} games, {a.matches} matches",
           flush=True)

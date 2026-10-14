@@ -180,8 +180,19 @@ def holds_back(seed: int, k: int, frac: float) -> bool:
     return ((seed * 1000 + k) * 2654435761 % 2 ** 32) / 2 ** 32 < frac
 
 
+class _Fixed:
+    """The sampled chunk as an agent, so sokubot.env.rules can wrap it (--rules)."""
+    words = None
+
+    def reset(self) -> None:
+        pass
+
+    def act(self, t):
+        return self.words
+
+
 def play_game(k: int, client: LearnerClient, make_game, seed: int, stats: dict,
-              probe: bool = False) -> None:
+              probe: bool = False, rules=None) -> None:
     """One game slot: launch, play rounds into segments until told to stop, relaunch on failure.
 
     `make_game(k, level)` launches at a COM difficulty. Under a curriculum the learner moves the
@@ -215,16 +226,24 @@ def play_game(k: int, client: LearnerClient, make_game, seed: int, stats: dict,
             env = VsComEnv(game.start(), timeout=120.0)
             builder = SegmentBuilder(meta["segment"], cfg)
             win = Window(meta["history"], meta["slots"], spec=client.obs.spec)
+            fixed = _Fixed()
+            ruled = rules(fixed) if rules else None     # inference-time rules layer, optional
             failures = 0
             while not client.stop.is_set():
                 win.reset()
+                if ruled:
+                    ruled.reset()
                 t = env.reset()
                 start, n = t.score, 0
                 o = observe(client.obs, win, t)
                 while True:
                     version, pol = client.current
                     act, lp = sample(pol, o, meta["jitter_sigma"], gen)
-                    t2 = env.step(buttons_to_words(act))
+                    words = buttons_to_words(act)
+                    if ruled:      # rules override what is PLAYED; the sampled act is what is logged
+                        fixed.words = words
+                        words = ruled.act(t)
+                    t2 = env.step(words)
                     terminal = not t2.fight
                     n += 1
                     out = 0.0
@@ -290,12 +309,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     default=Path("~/sfe-vscom-dll/SokuFrameExtractor.dll").expanduser())
     ap.add_argument("--work", type=Path, default=None)
     ap.add_argument("--local", type=Path, default=None)
+    # Optional inference-time rules layer (sokubot/env/rules.py), as scripts/vscom_play.py. The
+    # rules change the PLAYED chunk; the learner still trains on the sampled action (a biased,
+    # "rules are part of the environment" setup). Default none.
+    ap.add_argument("--rules", choices=("none", "safecommit", "holdguard", "both"), default="none")
+    ap.add_argument("--rules-horizon", type=float, default=30.0)
+    ap.add_argument("--rules-reach", type=float, default=0.3)
+    ap.add_argument("--rules-spells", action="store_true")
+    ap.add_argument("--rules-release", type=int, default=2)
+    ap.add_argument("--rules-low-guard", action="store_true")
+    ap.add_argument("--rules-chars", default="", help="comma-separated COM character ids")
     return ap.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     from scripts import vscom_play
     a = parse_args(argv)
+    if a.rules != "none":
+        # Not safe yet: a rules override executes an action other than the sampled one, but the
+        # trajectory stores the sample's logp, so PPO would credit it with the guard's outcome.
+        # Needs a per-step `overridden` mask in SegmentBuilder/ppo_update (policy + KL terms
+        # zeroed, value/GAE kept). Until then plain PPO only.
+        raise SystemExit("--rules in PPO actors is disabled: overridden steps are not masked "
+                         "out of the policy/KL losses (see comment in vscom_actor.main)")
     host = socket.gethostname().split(".")[0]
     actor_id = f"{host}-{os.getpid()}"
     a.work = a.work or Path(f"~/sfe-vscom-work/actors/{actor_id}").expanduser()
@@ -325,12 +361,22 @@ def main(argv: list[str] | None = None) -> int:
             b.level = level
         return vscom_play.game_for(k, b, replays)
 
+    rules = None
+    if a.rules != "none":
+        from sokubot.env.rules import with_rules
+        rch = tuple(int(c) for c in a.rules_chars.split(",") if c.strip())
+
+        def rules(inner):
+            return with_rules(inner, a.rules, horizon=a.rules_horizon, reach=a.rules_reach,
+                              spells=a.rules_spells, release=a.rules_release,
+                              low_guard=a.rules_low_guard, chars=rch)
+
     stats = {"decisions": 0, "rounds": 0, "failures": 0}
     threads = []
     for k in range(a.games):
         # One probe game per actor task: process 0's first game (game_offset 0, slot 0).
         th = threading.Thread(target=play_game, args=(k, client, make_game, a.seed, stats),
-                              kwargs={"probe": a.game_offset + k == 0}, daemon=True)
+                              kwargs={"probe": a.game_offset + k == 0, "rules": rules}, daemon=True)
         th.start()
         threads.append(th)
         time.sleep(2.0)
