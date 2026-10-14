@@ -168,6 +168,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sfe", type=Path, default=home / "K0NTR0L-2/SokuFrameExtractor")
     ap.add_argument("--display", default=os.environ.get("DISPLAY", ":0"))
     ap.add_argument("--greedy", action="store_true", help="the most likely action, not a sample")
+    ap.add_argument("--couple", default="dir", help="coupled sampling probe (dir = hold the direction per chunk)")
+    ap.add_argument("--temp-rule", default="vfar:0.4:0.4,far:0.6:0.6,else:0.8:0.8",
+                    help="decisive decoding (rules.TempRule); distance-only conds, safe with the bot on P2; '' = off")
     ap.add_argument("--no-pad", action="store_true", help="do not start the SNES remapper")
     a = ap.parse_args(argv)
 
@@ -208,7 +211,10 @@ def main(argv: list[str] | None = None) -> int:
     game = VsComGame(argv_game, env, log_path=work / "game.log", connect_timeout=600.0)
     import torch
     torch.set_num_threads(1)          # a 3x512 MLP; leave the cores to the game's renderer
-    agent = PolicyAgent(a.policy, sample=not a.greedy, side=1)
+    agent = PolicyAgent(a.policy, sample=not a.greedy, side=1, couple=a.couple)
+    if a.temp_rule:
+        from sokubot.env.rules import TempRule
+        agent = TempRule(agent, a.temp_rule)
     print("launching the game (a fresh prefix takes ~30 s the first time)...", flush=True)
     try:
         link = game.start()
