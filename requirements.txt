@@ -12,3 +12,12 @@ gym_pusht>=0.1.6
 pymunk>=6.6,<7
 
 # Soku dataset loader shells out to ffmpeg/ffprobe; no Python binding needed.
+
+# Self-play arena ratings, live play, figures and the test suite.
+trueskill
+opencv-python-headless
+pillow
+matplotlib
+torchvision
+evdev; sys_platform == "linux"
+pytest

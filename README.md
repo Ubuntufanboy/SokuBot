@@ -106,7 +106,7 @@ python -m pytest -q          # the test suite
 python -m scripts.play_vs_bot --policy path/to/policy.pt
 ```
 
-- The game itself, replays, checkpoints and cluster job scripts are not included. Running against the real game needs Hisoutensoku and [SokuFrameExtractor](https://github.com/Ubuntufanboy/SokuFrameExtractor).
+- The game itself, replays, checkpoints and cluster job scripts are not included. Running against the real game needs Hisoutensoku and [SokuFrameExtractor](https://github.com/Ubuntufanboy/SokuFrameExtractor) from its [`vscom-render-skip`](https://github.com/Ubuntufanboy/SokuFrameExtractor/tree/vscom-render-skip) branch, which has the vs-AI loop, the agent link and the game sandbox. Point `--sfe` at that checkout.
 - [`docs/CODEMAP.md`](docs/CODEMAP.md) maps every module and entry point: data capture, BC, PPO, the arena and evaluation.
 
 ---
