@@ -125,7 +125,7 @@ def ridge_probe(
     Note the split is over *rows*. When rows are consecutive frames of one
     episode this leaks -- neighbouring frames are near-duplicates, so the
     held-out set is not independent. Split by episode upstream when that matters
-    (see scripts/horizon_ablation.py).
+    (see scripts/archive/pixel_world_model/horizon_ablation.py).
     """
     if len(z) != len(y):
         raise ValueError(f"z has {len(z)} rows, y has {len(y)}")

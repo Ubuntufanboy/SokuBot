@@ -1,216 +1,130 @@
+<div align="center">
+
 # SokuBot
 
-Superhuman Soku AI bot trained using LeWorld and AdaJEPA.
+**A fighting-game AI for Touhou 12.3 *Hisoutensoku*.**<br>
+It plays Cirno. It learned from 20,000 human replays, then from the game's own AI, then from itself.
 
-A ~15.6M-parameter **action-conditioned latent world model** for Touhou 12.3
-*Hisoutensoku*, built from [LeWorldModel](https://arxiv.org/abs/2603.19312) and
-[AdaJEPA](https://arxiv.org/abs/2606.32026).
+![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)
+![PyTorch](https://img.shields.io/badge/PyTorch-EE4C2C?logo=pytorch&logoColor=white)
+![BC + PPO](https://img.shields.io/badge/RL-BC%20%E2%86%92%20PPO%20%E2%86%92%20self--play-ff5fa2)
+![TrueSkill](https://img.shields.io/badge/ratings-TrueSkill-4fd6c7)
+![License](https://img.shields.io/badge/license-GPL--3.0-blue)
 
-The model watches gameplay frames, learns to predict what happens next **in
-latent space** under a given set of button presses, and then plays by searching
-for the button sequence whose imagined future best matches a goal. There is no
-pixel decoder, no reward signal, and no expert policy: training is purely
-self-supervised on offline replays.
+<img src="docs/media/hero.webp" width="420" alt="SokuBot playing Cirno in Hisoutensoku">
 
-Data comes from
-[SokuFrameExtractor](https://github.com/Ubuntufanboy/SokuFrameExtractor)
-(milestone 2), which captures frame-accurate `(video, inputs)` pairs from replay
-files by hooking the game.
+</div>
 
-## Architecture
+---
 
-```
-frame_t (224x224x3) ──ViT-Tiny────▶ z_t (192-d)  ─┐
-                     patch 14                     │  causal over the
-                     12L x 192 x 3H               │  observation history
-                     [CLS] → MLP+BatchNorm        │
-                                                  ▼
-action chunk ──MLP──▶ c_t ──AdaLN-Zero──▶ Latent Predictor ──▶ zhat_{t+1}
-(frame_skip x buttons)                    6L x 384 x 16H, causal
-                                          → MLP+BatchNorm
+## Results
 
-loss:  L = || zhat_{t+1} - z_{t+1} ||^2  +  0.1 * SIGReg(Z)
-```
+<p align="center"><img src="docs/media/progress.webp" width="760" alt="Rounds won against the Lunatic AI by training stage: 1.7%, 18.4%, 95.3%, 96.1%"></p>
 
-| component | shape | params |
-|---|---|---|
-| encoder (ViT-Tiny, patch 14) | 192 x 12L x 3H | **5.54M** |
-| predictor (causal, AdaLN-Zero) | 384 x 6L x 16H | **9.94M** |
-| action encoder | 20x4 → 256 → 384 | 0.12M |
-| **total** | | **15.60M** |
+| Stage | Rounds won vs the game's AI on Lunatic (all 20 characters) |
+|---|---|
+| Untrained starting policy | 7 / 407 (1.7%) |
+| PPO self-play inside a learned world model | 164 / 893 (18.4%) |
+| Behaviour cloning on human replays, then PPO on the real game | 3,181 / 3,339 (95.3%) |
+| Self-play on top of that | **395 / 411 (96.1%)**, and 196 of 200 matches |
 
-**No stop-gradient, no EMA, no target encoder.** Gradients flow through the
-prediction target as well as the prediction. Collapse is prevented by SIGReg
-(a differentiable normality test that pushes the latent toward `N(0, I)`) plus
-the projector's non-affine BatchNorm, exactly as in LeWM.
+Against people it has won rounds without taking a hit, including one against a player with years of experience. On the online ladder it sits at about **1200 Elo** ("Bronze"). The best players have more than double that, so there's a long way to go.
 
-At test time, AdaJEPA closes the loop: after each executed action the observed
-transition becomes a self-supervised target, one gradient step updates only the
-final layers of the encoder and predictor, and the planner replans with the
-updated model.
+<p align="center"><img src="docs/media/no_damage_round.webp" width="400" alt="A round against a human player won without taking damage"><br><sub>A round against a human player, won without taking a single hit.</sub></p>
 
-## Install
+<table>
+<tr>
+<td align="center"><img src="docs/media/vs_human_marisa_r1.webp" width="200" alt="vs a human Marisa"><br><sub>vs a human (Marisa)</sub></td>
+<td align="center"><img src="docs/media/vs_human_youmu.webp" width="200" alt="vs a human Youmu"><br><sub>vs a human (Youmu)</sub></td>
+<td align="center"><img src="docs/media/vs_ai_tenshi.webp" width="200" alt="vs the game's AI playing Tenshi"><br><sub>vs the Lunatic AI (Tenshi)</sub></td>
+<td align="center"><img src="docs/media/vs_ai_yuyuko.webp" width="200" alt="vs the game's AI playing Yuyuko"><br><sub>vs the Lunatic AI (Yuyuko)</sub></td>
+</tr>
+</table>
 
-```bash
-python -m venv --system-site-packages .venv     # reuse a system torch if present
-.venv/bin/pip install -r requirements.txt
+---
+
+## How it works
+
+```mermaid
+flowchart LR
+    G[Hisoutensoku<br/>+ SokuFrameExtractor] -->|frames, inputs and<br/>game state per frame| R[20k captured<br/>human replays]
+    R --> BC[Behaviour cloning<br/>Cirno's state policy]
+    BC --> PPO[PPO vs the game's AI<br/>on the real game]
+    PPO --> A[Self-play arena<br/>20 characters, TrueSkill]
+    A --> L[Live play<br/>vs people]
 ```
 
-`pymunk` is pinned below 7.0: `gym_pusht` 0.1.6 calls
-`Space.add_collision_handler`, which pymunk 7 removed, and the environment
-raises on its first `reset()` otherwise.
+**1. Data.** Everything starts with [SokuFrameExtractor](https://github.com/Ubuntufanboy/SokuFrameExtractor), a module loaded into the game. It hooks the frame present call, streams every frame into FFmpeg, and writes both players' inputs and the game state for that same frame. Replays turn into training data with no menus and no keypresses. It also runs matches against the game's AI with no menus, and hands the controls to an agent over a socket.
+
+**2. Behaviour cloning.** A state policy learns what diamond-, platinum- and gold-league Cirno players pressed, from about 20,000 replays. This was the step change: it found actions that PPO alone would have taken ages to discover, *including blocking*.
+
+**3. PPO on the real game.** One GPU learner and many CPU actors, each running the game under Wine, play the Lunatic AI with the BC policy as the starting point and the KL anchor.
+
+**4. Self-play.** Once it won over 90% against the Lunatic AI, that signal was too weak to learn from. The arena trains **20 agents, one per character**, against each other, rates them with TrueSkill, and gives extra matches to any character that falls behind ([`sokubot/arena/`](sokubot/arena)).
+
+<details>
+<summary><b>Decoding temperature mattered as much as training</b></summary>
+
+At one point the bot beat melee characters over 90% of the time and zoners only about 40%. The cause turned out to be how the policy was *decoded*: sampling at temperature 1 made it too aggressive. Separate temperatures for direction and buttons, then an adaptive rule, made it win a steady 75-80% against zoners and melee characters alike.
+
+<p align="center"><img src="docs/media/temperature.webp" width="560" alt="Round win rate against four zoner characters by direction and button temperature"></p>
+
+<sub>The same trained bot against four zoner characters at different temperatures. Plain sampling (bottom right) won 46% of rounds; sharper settings won up to 91%.</sub>
+
+</details>
+
+---
+
+## Vision vs RAM
+
+There are two ways the bot can see the game:
+
+- **Game state (the strong bot).** Positions, health, meters, cards and projectiles, read straight from the game's memory through SokuFrameExtractor.
+- **Pure vision.** [`sokubot/live/agent.py`](sokubot/live/agent.py) captures only the window's pixels and drives a virtual gamepad. The HUD is tiny, positions are hard to read at Soku's resolution, and telling which character is the bot is surprisingly hard, so this variant is weaker for now.
+
+---
+
+## The world-model line
+
+The first approach was to learn the game entirely inside a world model and plan or train in imagination: a ViT-Tiny pixel encoder and a JEPA-style predictor trained end to end with SIGReg ([`sokubot/model/`](sokubot/model)), then MPC and GRPO inside it.
+
+<p align="center"><img src="docs/media/world_model_horizon.webp" width="560" alt="How quickly the world model's imagined state drifts from the real one"></p>
+
+<sub>How fast the early world model's imagination drifted. By about three seconds, the imagined game has almost nothing in common with what really happened.</sub>
+
+The hardest problem: the model learned that *touching an attack means taking damage*. That's not true in Soku. Hold away from an attack and you block it. The link between blocking and health could only be learned from direct experience, and a bot sees no reason to block until it has blocked. Behaviour cloning fixed that, and RL then tied blocking to health. The world-model findings are written up in [`future_paper/`](future_paper), and the bugs found along the way in [`docs/BUGS.md`](docs/BUGS.md).
+
+---
 
 ## Quick start
 
 ```bash
-# 1. Smoke test -- offline, CPU, a few minutes. Collects its own PushT data.
-python -m sokubot.tests.smoke
+pip install -r requirements.txt
+python -m pytest -q          # the test suite
 
-# 2. Collect PushT trajectories, then train the paper-sized model.
-python -m scripts.collect_pusht --out data/pusht --episodes 2000
-python -m sokubot.train --preset pusht --data-root data/pusht --device cuda
-
-# 3. Goal-conditioned planning: frozen model vs AdaJEPA test-time adaptation.
-python -m scripts.eval_pusht --ckpt checkpoints/sokubot.pt --data-root data/pusht
-
-# 4. Train on Soku captures (points at SokuFrameExtractor output directories).
-python -m sokubot.train --preset soku --data-root /path/to/dataset --device cuda
+# Play the bot yourself: you on P1 with your own controller, the bot on P2
+python -m scripts.play_vs_bot --policy path/to/policy.pt
 ```
 
-`Config` in `config.py` is the single source of truth; `Config.pusht()`,
-`Config.soku()` and `Config.tiny()` are the presets.
+- The game itself, replays, checkpoints and cluster job scripts are not included. Running against the real game needs Hisoutensoku and [SokuFrameExtractor](https://github.com/Ubuntufanboy/SokuFrameExtractor).
+- [`docs/CODEMAP.md`](docs/CODEMAP.md) maps every module and entry point: data capture, BC, PPO, the arena and evaluation.
 
-## Layout
+---
 
-```
-sokubot/
-  config.py            all dimensions and hyper-parameters
-  model/
-    layers.py          attention, MLP, AdaLN-Zero block, MLP+BatchNorm projector
-    encoder.py         ViT-Tiny observation encoder
-    predictor.py       causal action-conditioned latent predictor
-    action_encoder.py  action chunk -> conditioning vector
-    world_model.py     the trainable stack + autoregressive rollout
-  losses/
-    prediction.py      next-embedding MSE (teacher forcing, no stop-grad)
-    sigreg.py          Epps-Pulley normality statistic over random projections
-  planning/
-    cem.py             CEM (paper default) and gradient-descent planners
-    adajepa.py         test-time adaptation + plan-execute-adapt-replan loop
-  data/
-    episode.py         npz episode format, action normalisation
-    window.py          sub-trajectory windowing
-    pusht.py           PushT env wrapper + block-biased data collection
-    soku.py            streaming loader over SokuFrameExtractor captures
-  probe.py             linear probe from latent to ground-truth state
-  train.py             training loop
-  tests/smoke.py       end-to-end verification
-scripts/               data collection, evaluation, hyper-parameter sweep
-```
+## Repository map
 
-## Two things worth knowing before you change anything
-
-**1. SIGReg's sample-size factor decides whether the objective has a global
-minimum at collapse.** The classical Epps-Pulley statistic is
-`T_n = n * integral |phi_n - phi_0|^2 w dt`. Measured here, SIGReg is ~0.004 on a
-true `N(0, I)` sample and ~0.409 on a collapsed one. Without the `n`,
-`lambda * SIGReg` tops out at 0.041 while a healthy `L_pred` is ~1.0 — so
-collapsing costs 0.04 and saves 1.0, and gradient descent takes that trade. The
-first PushT run here collapsed by step 10 for exactly this reason.
-
-The escape is also one-way: at an exactly collapsed latent every projection is 0,
-the empirical characteristic function is identically 1, and
-`d/dz cos(t*z)|_0 = 0`, so SIGReg's gradient vanishes. It can prevent collapse
-but never undo it. `Config.sigreg_scale_n` defaults to `True`.
-
-**2. Effective rank does not detect collapse — it reports the opposite.**
-Sweeping λ on PushT (`scripts/sweep_lambda.py`, 150 steps, probe-scored):
-
-| λ | probe R² | `L_pred` | latent var | eff. rank | |
-|---|---|---|---|---|---|
-| 0.0   | 0.097 | 0.0001 | 0.000 | **59.5** | collapsed |
-| 0.003 | 0.112 | 0.0001 | 0.000 | 59.0 | collapsed |
-| 0.01  | 0.090 | 0.0001 | 0.000 | 57.5 | collapsed |
-| 0.03  | 0.092 | 0.0001 | 0.000 | 45.2 | collapsed |
-| **0.1** | **0.242** | 0.250 | 0.935 | **3.5** | **healthy** |
-| 0.3   | 0.235 | 0.368 | 0.964 | 6.8 | over-regularised |
-| 1.0   | 0.179 | 0.620 | 0.952 | 12.3 | over-regularised |
-
-The collapsed models score *near the maximum* effective rank. Once the
-projector's output is constant, BatchNorm divides it by ~zero and what remains
-is float noise — isotropic, so a flat covariance spectrum and high entropy. The
-best model scores 3.5, because PushT really does have about five degrees of
-freedom, and effective rank then climbs monotonically with λ as SIGReg pushes
-the latent toward isotropy at the cost of predictive structure. The metric
-tracks λ, not quality.
-
-Use `latent_var` as the cheap signal (0 means collapsed) and `probe.py` as the
-real one: a linear map from the frozen latent to ground-truth simulator state,
-scored by held-out R². This is LeWM's own evaluation (Tab. 1), and it is the
-only column above that ranks the models correctly.
-
-λ = 0.1 — the paper's value — is a true interior optimum here: below it the
-latent collapses outright, above it prediction degrades smoothly. That two-sided
-result is also what confirms the sample-size scaling above is not simply
-inflating the regulariser; if it were, larger λ would have compensated.
-
-Reproduce with `python -m scripts.sweep_lambda --data-root data/pusht-smoke`.
-The random-init baseline is stochastic (R² 0.036–0.101 across runs) because it
-measures random features; compare against the baseline from the same run.
-
-## Soku specifics
-
-* **Actions are 20 binary channels** — both players' ten buttons
-  (`up down left right a b c d change spell`). The model is conditioned on both,
-  which is the strongest possible offline world model.
-
-  *Open issue for the inference loop:* at play time the opponent's buttons are
-  not observable. Planning will need either an opponent model, marginalisation
-  over the opponent channel, or a model retrained with dropout on those inputs.
-  Nothing in milestone 3 depends on resolving this; the live control loop does.
-
-* **Decision rate is 15 Hz** (`frame_skip = 4` at the game's 60 fps). One action
-  chunk is 4 ticks x 20 buttons.
-
-* **Video is decoded on the fly, never pre-shredded into arrays.** 200 hours at
-  60 fps is 43.2M frames; even decimated to 15 Hz and stored as raw 224x224x3
-  uint8 that is ~1.6 TB against the 130 GB of mp4 it came from. `data/soku.py`
-  runs one sequential ffmpeg process per capture, decimates inside the filter
-  graph, and shuffles through a buffer.
-
-* **Inputs are cross-checked as they are read.** The extractor writes each frame's
-  buttons twice — as a bitmask and as ten boolean columns — and `read_actions`
-  verifies they agree. A single flipped bit on disk makes them disagree; without
-  the check it would silently teach the model a transition that never happened.
-
-## Status
-
-- [x] Milestone 1 — capture tooling refactor ([SokuFrameExtractor](https://github.com/Ubuntufanboy/SokuFrameExtractor))
-- [x] Milestone 2 — headless containerised replay collection at fleet scale
-- [x] Milestone 3 — LeWM + AdaJEPA model, trained and smoke-tested on PushT
-- [x] Milestone 4 — trained on the full Soku corpus; GRPO policy learns in the imagined world
-- [ ] Milestone 5 — real-time inference and control loop **(blocked, see below)**
-
-**Currently paused.** The world model works (skill +0.86) and GRPO learns — the
-best policy reaches `net +0.00215` and exceeds human damage throughput in
-world-model units. The blocker is actuation, not learning: Wine's DirectInput
-reads real evdev devices, so synthetic keystrokes never reach the game. Until
-that is solved the agent cannot press a button in Soku, and every number stays
-inside the simulator.
-
-### Documentation
-
-| document | read it for |
+| Path | What it does |
 |---|---|
-| **[`docs/HANDOFF.md`](docs/HANDOFF.md)** | **Start here.** Current state, every number with its units, how to rebuild from scratch, what to do next. |
-| [`docs/ARTIFACTS.md`](docs/ARTIFACTS.md) | What every checkpoint, probe and policy in `~/K0NTR0L-2/artifacts` is, and which are reproducible. |
-| [`docs/BUGS.md`](docs/BUGS.md) | Eight bugs that produced plausible-looking wrong numbers, and the pattern three of them shared. |
-| [`docs/MILESTONE4_STATUS.md`](docs/MILESTONE4_STATUS.md) | Historical reasoning, layered chronologically. Superseded — read `HANDOFF.md` first. |
+| [`sokubot/data/`](sokubot/data) | Replay and state loaders, the game-state channels, the BC bank |
+| [`sokubot/rl/`](sokubot/rl) | Policies, PPO on the real game, GRPO, rewards, critics |
+| [`sokubot/arena/`](sokubot/arena) | 20-character self-play: roster, matchmaking and catch-up rule, TrueSkill, P2 mirroring |
+| [`sokubot/env/`](sokubot/env) | The real game against its own AI, as an environment |
+| [`sokubot/live/`](sokubot/live) | The live loop: capture, inference link, scheduler, virtual gamepad, hotkeys |
+| [`sokubot/model/`](sokubot/model) | Pixel encoder, predictor and world model |
+| [`sokubot/planning/`](sokubot/planning) | HitQ, a value net for planning |
+| [`sokubot/rating/`](sokubot/rating) | TrueSkill player ratings |
+| [`scripts/`](scripts) | Entry points (`python -m scripts.NAME`): BC, PPO, arena, evaluation, play |
+| [`tests/`](tests) | pytest suite |
+| [`future_paper/`](future_paper) | Findings and open questions from the world-model line |
 
-## Papers
-
-- LeWorldModel — *Stable End-to-End Joint-Embedding Predictive Architecture from Pixels* ([arXiv:2603.19312](https://arxiv.org/abs/2603.19312))
-- AdaJEPA — *An Adaptive Latent World Model* ([arXiv:2606.32026](https://arxiv.org/abs/2606.32026))
-- LeJEPA / SIGReg ([arXiv:2511.08544](https://arxiv.org/abs/2511.08544))
-- DiT — AdaLN-Zero conditioning ([arXiv:2212.09748](https://arxiv.org/abs/2212.09748))
-- DINO-WM ([arXiv:2411.04983](https://arxiv.org/abs/2411.04983))
+Licensed under the [GPL-3.0](LICENSE).

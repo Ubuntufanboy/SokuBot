@@ -26,6 +26,8 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset, IterableDataset
 
 from .config import Config
+import torch.nn.functional as F
+
 from .losses import prediction_loss, sigreg_stepwise
 from .model.world_model import LeWorldModel
 
@@ -116,6 +118,23 @@ def enable_fast_math(cfg: Config) -> None:
     torch.backends.cudnn.benchmark = True
 
 
+_STATE_PW = None
+
+
+def _state_pos_weight() -> torch.Tensor:
+    """Per-channel positive weights for the binary state channels, built once.
+
+    The values come from measured base rates and never change, so constructing
+    the tensor on every training step would be a pointless allocation on the
+    hot path.
+    """
+    global _STATE_PW
+    if _STATE_PW is None:
+        from .model.state_head import default_pos_weight
+        _STATE_PW = default_pos_weight()
+    return _STATE_PW
+
+
 def compute_losses(
     model: LeWorldModel, batch: Dict, cfg: Config, want_metrics: bool = True
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
@@ -126,9 +145,128 @@ def compute_losses(
     actions = batch["actions"].to(device, non_blocking=True)  # [B, T, ticks, A]
 
     out = model(obs, actions)
-    l_pred = prediction_loss(out.zhat, out.z)
+    # STOP-GRADIENT ON THE TARGET, optionally.
+    #
+    # The encoder receives prediction gradient from BOTH sides of this loss:
+    # through `zhat = predictor(encode(obs))`, and through the target `z`
+    # itself. The second path is pressure to make future latents EASY TO
+    # PREDICT, and the cheapest way to satisfy it is to stop representing
+    # whatever moves -- which is exactly the position we need.
+    #
+    # Measured: a randomly-initialised encoder reads the play-area mirror at
+    # probe_play 0.90 on real frames, and 300 steps of training takes it to
+    # 0.77 -- identically with SIGReg, the HUD head and the counterfactual term
+    # each switched off, and identically with all of them off at once. Nothing
+    # in the auxiliary objective is responsible; the next-latent prediction is.
+    #
+    # Detaching the target is what I-JEPA and BYOL do for the same reason, and
+    # it removes that path by construction rather than trying to outweigh it.
+    target = out.z.detach() if getattr(cfg, "pred_detach_target", False) else out.z
+    l_pred = prediction_loss(out.zhat, target)
     l_sig = sigreg_stepwise(out.z, cfg)
     total = l_pred + cfg.lambda_sigreg * l_sig
+
+    # ---- action discrimination, carried throughout rather than bolted on ----
+    # `scripts/archive/pixel_world_model/finetune_action.py` bought this as a 12k-step post-hoc fine-tune:
+    # discrimination 1.3869 -> 0.118 nats, at a cost of skill 0.8642 -> 0.7948.
+    # Phase 1 then measured that any further predictive fine-tuning erodes it
+    # again -- held-out action->return correlation at h=4 fell from +0.2622 to
+    # +0.1938 (unrolled loss) and +0.1545 (one-step). A property that decays
+    # under ordinary training belongs in the objective, not in a finishing step.
+    l_cf = torch.zeros((), device=device)
+    if cfg.cf_coef > 0:
+        from scripts.archive.pixel_world_model.finetune_action import counterfactual_loss
+        l_cf, cf_acc = counterfactual_loss(model, out.z, actions, cfg.cf_negatives)
+        total = total + cfg.cf_coef * l_cf
+    else:
+        cf_acc = torch.zeros((), device=device)
+
+    # ---- supervised HUD readout ----
+    # Nothing else in the objective asks the latent to carry the state the reward
+    # reads, and the cost is measured: the encoder degrades health to a residual
+    # of 0.117 where data/hud.py reads 0.012 from the same pixels. Labels are free
+    # and human-validated; see data/hud.read_frame_hud.
+    # ---- inverse dynamics: what the representation is FOR ----
+    # Prediction shapes the latent toward what is easy to predict, which is how
+    # position, spirit and projectiles were lost while health and the KO banner
+    # survived (spatial_probe: AUC 0.540 for the characters swapping sides
+    # against 0.956 for the HUD swapping sides). Naming the buttons that caused a
+    # transition requires keeping what distinguishes them, so this pulls the
+    # opposite way, and its gradient reaches the encoder on purpose.
+    l_idm = torch.zeros((), device=device)
+    idm_metrics: Dict[str, float] = {}
+    if getattr(cfg, "idm_coef", 0.0) > 0 and model.idm_head is not None:
+        from .model.inverse_dynamics import inverse_dynamics_loss
+        l_idm, idm_metrics = inverse_dynamics_loss(
+            model.idm_head, out.z, actions,
+            pos_weight=getattr(cfg, "idm_pos_weight", 1.0))
+        total = total + cfg.idm_coef * l_idm
+
+    l_hud = torch.zeros((), device=device)
+    if cfg.hud_coef > 0 and "hud" in batch:
+        hud = batch["hud"].to(device, non_blocking=True)       # [B, T, N_HUD]
+        l_hud = F.mse_loss(model.predict_hud(out.z), hud)
+        total = total + cfg.hud_coef * l_hud
+
+    state_metrics: dict = {}
+    if getattr(cfg, "state_coef", 0.0) > 0 and "state" in batch:
+        from .model.state_head import state_loss
+        st = batch["state"].to(device, non_blocking=True)   # [B, T, 2, C]
+        valid = batch.get("state_valid")
+        valid = valid.to(device, non_blocking=True) if valid is not None else None
+        l_state, state_metrics = state_loss(
+            model.predict_state(out.z), st, valid,
+            pos_weight=_state_pos_weight().to(out.z.device))
+        total = total + cfg.state_coef * l_state
+
+        # The same frames with ONLY the play area mirrored, labelled with the
+        # sign of dx and facing flipped. The HUD is byte-identical between the
+        # pair, so it carries no information about the answer and the encoder
+        # cannot use it -- which is the point, because it currently does:
+        # mirroring the whole frame is detectable at AUC 0.958 and mirroring
+        # just the play area at 0.620.
+        if getattr(cfg, "mirror_coef", 0.0) > 0:
+            from .model.state_head import (mirror_play, mirror_projectiles,
+                                           mirror_targets)
+            obs_m = mirror_play(batch["obs"].to(device, non_blocking=True))
+            zm = model.encode(obs_m.reshape(-1, *obs_m.shape[-3:]).float() / 255.0
+                              if obs_m.dtype == torch.uint8 else
+                              obs_m.reshape(-1, *obs_m.shape[-3:]))
+            zm = zm.reshape(*obs_m.shape[:2], -1)
+            # `mirror_targets` returns a channel MASK as well as the flipped
+            # labels, and the mask is not optional. Absolute `x` has no correct
+            # value under an image mirror -- the reflection is about the camera
+            # centre and the camera pans with the action -- so training it here
+            # would teach a false relationship on every off-centre frame.
+            st_m, ch_mask = mirror_targets(st)
+            l_mirror, mirror_metrics = state_loss(
+                model.predict_state(zm), st_m, valid,
+                pos_weight=_state_pos_weight().to(zm.device),
+                channel_mask=ch_mask.to(zm.device))
+            total = total + cfg.mirror_coef * l_mirror
+            state_metrics["mirror_loss"] = mirror_metrics["state_loss"]
+            state_metrics["mirror_dx_r2"] = mirror_metrics.get("state_dx_r2", 0.0)
+
+            if getattr(cfg, "proj_coef", 0.0) > 0 and "proj" in batch:
+                from .model.state_head import projectile_loss
+                pj_m = mirror_projectiles(
+                    batch["proj"].to(device, non_blocking=True))
+                l_pm, _ = projectile_loss(model.predict_projectiles(zm), pj_m,
+                                          valid)
+                total = total + cfg.mirror_coef * cfg.proj_coef * l_pm
+
+    # Projectiles. Outside the state block because it is a separate label with
+    # its own presence masking, and a corpus can carry one without the other.
+    if getattr(cfg, "proj_coef", 0.0) > 0 and "proj" in batch:
+        from .model.state_head import projectile_loss
+        pj = batch["proj"].to(device, non_blocking=True)     # [B,T,2,slots,F]
+        pvalid = batch.get("state_valid")
+        pvalid = (pvalid.to(device, non_blocking=True)
+                  if pvalid is not None else None)
+        l_proj, proj_metrics = projectile_loss(
+            model.predict_projectiles(out.z), pj, pvalid)
+        total = total + cfg.proj_coef * l_proj
+        state_metrics.update(proj_metrics)
 
     # Every entry below ends in .item(), which synchronises the GPU and drains
     # the pipeline, and effective_rank runs a CPU eigendecomposition on top.
@@ -142,6 +280,12 @@ def compute_losses(
             "loss": float(total.item()),
             "l_pred": float(l_pred.item()),
             "l_sigreg": float(l_sig.item()),
+            "l_cf": float(l_cf.item()),
+            "l_idm": float(l_idm.item()),
+            **idm_metrics,
+            **state_metrics,
+            "cf_acc": float(cf_acc.item()) if cfg.cf_coef > 0 else 0.0,
+            "l_hud": float(l_hud.item()),
             "latent_var": float(flat.var(dim=0).mean().item()),
             "eff_rank": effective_rank(flat.detach()),
         }
@@ -269,9 +413,16 @@ def train(
         if callback and callback_every and (step + 1) % callback_every == 0:
             callback(model, step + 1, history)
         if verbose and metrics and (step % log_every == 0 or step == steps - 1):
+            # `idm_acc` is shown only when the term is active, so runs without it
+            # keep their existing line format. It is shown *at all* because the
+            # first inverse-dynamics run printed loss, pred and sigreg and left
+            # the one quantity the run existed to move invisible until the eval.
+            extra = (f"| idm {metrics['idm_acc']:5.3f} "
+                     if "idm_acc" in metrics else "")
             print(
                 f"step {step:6d} | loss {metrics['loss']:8.4f} "
                 f"| pred {metrics['l_pred']:7.4f} | sigreg {metrics['l_sigreg']:7.4f} "
+                f"{extra}"
                 f"| var {metrics['latent_var']:6.3f} | erank {metrics['eff_rank']:7.2f} "
                 f"| {(time.time() - t0) / (step + 1):5.2f}s/it"
             )

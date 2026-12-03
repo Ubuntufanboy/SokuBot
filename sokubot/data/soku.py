@@ -39,6 +39,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, List, Optional, Sequence
 
+from .state import read_state
+
 import numpy as np
 import torch
 from torch.utils.data import IterableDataset, get_worker_info
@@ -59,6 +61,11 @@ class Capture:
     video: Path
     inputs: Path
     frames: int
+    # Written beside the video by pipeline/align_sidecar.py, indexed so row i
+    # is video frame i. None for captures that predate the state labels, which
+    # is most of the corpus until the re-run lands -- so this must stay
+    # optional rather than becoming a reason to drop a capture.
+    state: Path | None = None
 
 
 def discover_captures(roots: Sequence[Path | str]) -> List[Capture]:
@@ -86,6 +93,17 @@ def discover_captures(roots: Sequence[Path | str]) -> List[Capture]:
                 if not video.is_absolute():
                     video = mf.parent / video
                 inputs = video.parent / "inputs.csv"
+                # gz first: align_sidecar writes that by default, and a
+                # plain .csv beside it would be a stale full-column leftover.
+                # state_s<N>.csv first: it is the pre-strided form, already at
+                # decision-step rate, and is what a corpus staged over a slow
+                # link carries. gz next: align_sidecar writes that by default,
+                # and a plain state.csv beside it would be a stale full-column
+                # leftover.
+                state = next((c for c in (video.parent / "state_s5.csv",
+                                          video.parent / "state.csv.gz",
+                                          video.parent / "state.csv")
+                              if c.exists()), None)
                 if not (video.exists() and inputs.exists()):
                     continue
                 seen.add(rid)
@@ -94,6 +112,7 @@ def discover_captures(roots: Sequence[Path | str]) -> List[Capture]:
                         replay_id=rid,
                         video=video,
                         inputs=inputs,
+                        state=state,
                         frames=int(e.get("frames") or 0),
                     )
                 )
@@ -193,6 +212,65 @@ def decode_frames(
             proc.stderr.close()
 
 
+NATIVE = 480          # the capture resolution data/hud.py's geometry assumes
+
+
+def decode_frames_hud(
+    video: Path, size: int, frame_skip: int, chunk_frames: int = 64
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """Like `decode_frames`, but also reads the HUD -- before the resize.
+
+    Yields ``(frame[size,size,3] uint8, hud[8] float32)``.
+
+    The HUD has to be read at the native 480 px, not at whatever the model is
+    trained on, and that is the whole point. The spirit gauge is five six-pixel
+    hexagons; at the 224 px this project trained at they are about three pixels
+    and probe out of the latent at R^2 0.05. Reading them here, then handing the
+    model a resized frame, means the *labels* keep the resolution even where the
+    input does not.
+
+    Decoding at 480 and resizing in-process costs 1.15x the pipe bytes against
+    decoding at 448 directly, which is nothing next to what it buys.
+    """
+    from .hud import read_frame_hud
+    cmd = [
+        _ffmpeg_bin(), "-v", "error", "-nostdin",
+        "-i", str(video),
+        "-vf", f"select='not(mod(n\\,{frame_skip}))'",
+        "-vsync", "0",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+    ]
+    nbytes = NATIVE * NATIVE * 3
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            bufsize=nbytes * 4)
+    try:
+        assert proc.stdout is not None
+        import cv2
+        while True:
+            # A chunk at a time: read_frame_hud is vectorised over frames, and
+            # per-frame calls would pay its setup cost 43 million times.
+            raw = proc.stdout.read(nbytes * chunk_frames)
+            if not raw or len(raw) < nbytes:
+                break
+            n = len(raw) // nbytes
+            block = np.frombuffer(memoryview(raw)[: n * nbytes], dtype=np.uint8)
+            block = block.reshape(n, NATIVE, NATIVE, 3)
+            hud = read_frame_hud(block)
+            for i in range(n):
+                f = block[i]
+                if size != NATIVE:
+                    f = cv2.resize(f, (size, size), interpolation=cv2.INTER_LINEAR)
+                yield np.ascontiguousarray(f), hud[i]
+            if n < chunk_frames:
+                break
+    finally:
+        if proc.stdout:
+            proc.stdout.close()
+        proc.wait()
+        if proc.stderr:
+            proc.stderr.close()
+
+
 class SokuWindowDataset(IterableDataset):
     """Streams training windows out of SokuFrameExtractor captures.
 
@@ -241,12 +319,53 @@ class SokuWindowDataset(IterableDataset):
             return
 
         frame_buf: List[np.ndarray] = []
+        hud_buf: List[np.ndarray] = []
         idx = 0          # index of the next decision frame
         emitted = 0
-        for frame in decode_frames(cap.video, cfg.image_size, skip):
+        want_hud = cfg.hud_coef > 0
+        # Game-state labels, if this capture has them and the objective wants
+        # them. A capture without them is skipped rather than yielded with the
+        # channel missing: a batch where only some samples carry supervision
+        # would train the head on an unrepresentative subset without saying so.
+        want_state = getattr(cfg, "state_coef", 0.0) > 0
+        want_proj = getattr(cfg, "proj_coef", 0.0) > 0
+        n_slot = getattr(cfg, "proj_slots", 8)
+        state_arr = state_valid = proj_arr = None
+        state_strided = False
+        if want_state:
+            # The None check comes FIRST. 21 of the corpus's 2003 captures have
+            # no labels -- alignment refused them -- and reading `cap.state.name`
+            # before this killed a dataloader worker on every one of them, which
+            # surfaces as an AttributeError inside a worker process rather than
+            # as anything to do with missing labels.
+            if cap.state is None:
+                return
+            # A pre-strided sidecar is already at decision-step rate, so its row
+            # d IS source frame d*skip and the gather below becomes a direct
+            # index. Getting this backwards would read every fifth decision step
+            # as if it were consecutive: a factor-of-five error that produces a
+            # perfectly full array and no complaint at all.
+            state_strided = cap.state.name.startswith("state_s")
+            try:
+                state_arr, proj_arr, _act_ids, state_valid = read_state(cap.state)
+            except (ValueError, OSError) as exc:
+                print(f"[soku] skipping {cap.replay_id}: {exc}")
+                return
+            if want_proj and proj_arr.shape[2] < n_slot:
+                print(f"[soku] skipping {cap.replay_id}: sidecar has "
+                      f"{proj_arr.shape[2]} projectile slots, cfg wants {n_slot}")
+                return
+        stream = (decode_frames_hud(cap.video, cfg.image_size, skip) if want_hud
+                  else ((f, None) for f in
+                        decode_frames(cap.video, cfg.image_size, skip)))
+        for frame, hud in stream:
             frame_buf.append(frame)
+            if want_hud:
+                hud_buf.append(hud)
             if len(frame_buf) > T:
                 frame_buf.pop(0)
+                if want_hud:
+                    hud_buf.pop(0)
             idx += 1
             if len(frame_buf) < T:
                 continue
@@ -263,10 +382,28 @@ class SokuWindowDataset(IterableDataset):
                 actions[(start + k) * skip : (start + k) * skip + skip]
                 for k in range(T)
             ])                                     # [T, skip, 20]
-            yield {
+            sample = {
                 "obs": frames_to_chw(np.stack(frame_buf), as_uint8=cfg.loader_uint8),
                 "actions": torch.from_numpy(chunks).float(),
             }
+            if want_hud:
+                sample["hud"] = torch.from_numpy(np.stack(hud_buf)).float()
+            if want_state:
+                # Decision step d is source frame d*skip. A full-rate sidecar
+                # is indexed by source frame so the labels are gathered; a
+                # pre-strided one is already indexed by decision step, so the
+                # rows are the decision indices themselves.
+                rows = ([start + k for k in range(T)] if state_strided
+                        else [(start + k) * skip for k in range(T)])
+                if rows[-1] >= len(state_arr):
+                    break          # labels end before the video does
+                sample["state"] = torch.from_numpy(state_arr[rows]).float()
+                sample["state_valid"] = torch.from_numpy(
+                    state_valid[rows].copy())
+                if want_proj:
+                    sample["proj"] = torch.from_numpy(
+                        proj_arr[rows][:, :, :n_slot].copy()).float()
+            yield sample
 
     def __iter__(self) -> Iterator[dict]:
         caps = self._shard()

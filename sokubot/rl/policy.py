@@ -46,6 +46,41 @@ class PolicyOutput:
     entropy: torch.Tensor      # [B]
 
 
+def representable_prior(btn_probs, logit_bound: float, names=None):
+    """Floor button rates to what a bounded logit can actually express.
+
+    A corpus where a button is NEVER pressed gives log(p/(1-p)) -> -13.82 after
+    the 1e-6 clamp, and `set_action_prior` rightly refuses to represent that at
+    logit_bound 6.0 rather than silently shipping a shrunken prior. But
+    refusing is not an answer when the corpus legitimately contains zeros: the
+    self-play behaviour policy never presses `change` or `spell`, so their rate
+    is exactly 0.
+
+    Raising the bound is the wrong repair -- 6.0 is the value that stopped four
+    identical policy collapses. Flooring is the right one, and it is honest
+    about what it means: "as unlikely as this parameterisation can say". At
+    bound 6.0 that floor is p = 1/(1+e^6) = 0.00247.
+
+    This is not a licence to press them. A button the world model has never
+    seen pressed has no trustworthy predicted effect, and --button-tolerance
+    caps press rates at a multiple of the corpus rate, which for these is
+    essentially zero. The floor makes the prior representable; the constraint
+    keeps the policy near it.
+    """
+    import numpy as np
+    # Strictly INSIDE the bound. set_action_prior tests `>= L`, so flooring to
+    # exactly L trips the same guard this exists to satisfy -- measured: "needs
+    # logits up to 6.00 but logit_bound is 6.0".
+    lo = 1.0 / (1.0 + float(np.exp(logit_bound - 1e-2)))
+    q = np.clip(np.asarray(btn_probs, dtype=np.float64), lo, 1.0 - lo)
+    moved = np.flatnonzero(np.abs(q - np.asarray(btn_probs, np.float64)) > 1e-12)
+    if len(moved):
+        for i in moved:
+            nm = names[i] if names is not None and i < len(names) else f"btn{i}"
+            print(f"  prior floor: {nm} {float(btn_probs[i]):.6f} -> {q[i]:.6f} "
+                  f"(logit bound {logit_bound})", flush=True)
+    return q
+
 class SokuPolicy(nn.Module):
     """[B, H, latent] + side -> a distribution over one decision step."""
 
@@ -76,7 +111,7 @@ class SokuPolicy(nn.Module):
         # entropy floor: it is that the log-ratio to the reference is now
         # bounded by roughly 64L instead of reaching 1e14.
         self.logit_bound = logit_bound
-        # Which player the agent is. The user asked for the agent to know this,
+        # Which player the agent is. The agent needs to know this,
         # and it is load-bearing: the probe's channels are P1-first, so "my
         # health" is a different column depending on the side.
         self.side_emb = nn.Embedding(2, width)
@@ -133,8 +168,31 @@ class SokuPolicy(nn.Module):
             o = L * torch.tanh(o / L)
         return o[..., :3], o[..., 3:6], o[..., 6:]
 
-    def distributions(self, z_hist: torch.Tensor, side: torch.Tensor):
+    # Evaluation probe, never used in training: every logit is divided by this before the
+    # distributions are built, so <1 sharpens the policy and >1 flattens it (vscom_play
+    # --temperature). 1.0 changes nothing, bit for bit.
+    temperature = 1.0
+    temperature_btn = None      # buttons only; None = same as `temperature` (vscom_play --temperature-btn)
+
+    def distributions(self, z_hist: torch.Tensor, side: torch.Tensor, temp=None):
+        """`temp` (optional): a temperature for THIS call only, a float or a tensor broadcastable
+        to the [B, ticks, K] logits (e.g. [B, 1, 1], one per row); it overrides `self.temperature`
+        for the directions and the buttons alike. A per-row tensor in `self.temperature` works the
+        same way (temperature-in-the-loop PPO sets it around the learner's forward). A TUPLE
+        `(t_dir, t_btn)` gives the directions and the buttons their own temperatures."""
         lr, ud, btn = self.logits(z_hist, side)
+        temp_btn = temp
+        if isinstance(temp, tuple):
+            temp, temp_btn = temp
+        t = self.temperature if temp is None else temp
+        if torch.is_tensor(t) or t != 1.0:
+            lr, ud = lr / t, ud / t
+        if temp is not None:
+            t_btn = temp_btn
+        else:
+            t_btn = t if self.temperature_btn is None else self.temperature_btn
+        if torch.is_tensor(t_btn) or t_btn != 1.0:
+            btn = btn / t_btn
         return (torch.distributions.Categorical(logits=lr),
                 torch.distributions.Categorical(logits=ud),
                 torch.distributions.Bernoulli(logits=btn))
@@ -152,12 +210,48 @@ class SokuPolicy(nn.Module):
         a[..., list(FREE_BUTTONS)] = free
         return a
 
+    @staticmethod
+    def _inverse_cdf(probs: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+        """Categorical draw: probs [..., K], a uniform u [...] -> index [...] by inverse CDF."""
+        return (probs.cumsum(-1) < u[..., None]).sum(-1).clamp(max=probs.shape[-1] - 1)
+
+    COUPLE_MODES = ("none", "all", "dir", "btn")
+
+    @torch.no_grad()
+    def from_uniforms(self, z_hist: torch.Tensor, side: torch.Tensor, u_lr: torch.Tensor,
+                      u_ud: torch.Tensor, u_btn: torch.Tensor) -> torch.Tensor:
+        """Actions [B, ticks, 10] from caller-held uniforms (u_lr, u_ud [B, 1]; u_btn [B, 1,
+        N_FREE]), shared by every tick: `forward(couple="all")` with the draws exposed, so a
+        caller can carry them across chunks (vscom.PolicyAgent's `sticky` probe)."""
+        d_lr, d_ud, d_btn = self.distributions(z_hist, side)
+        B, T, _ = d_lr.probs.shape
+        return self._assemble(self._inverse_cdf(d_lr.probs, u_lr.expand(B, T)),
+                              self._inverse_cdf(d_ud.probs, u_ud.expand(B, T)),
+                              (u_btn < d_btn.probs).float())
+
     def forward(self, z_hist: torch.Tensor, side: torch.Tensor,
-                sample: bool = True) -> PolicyOutput:
+                sample: bool = True, couple: str = "none") -> PolicyOutput:
+        """`couple` (sampling only; an evaluation probe, never used in training): ONE uniform per
+        chunk, shared by every tick and drawn by inverse CDF, for the two direction axes ("dir"),
+        the six buttons ("btn"), or both ("all"). Each tick keeps exactly its own marginal, but
+        the coupled ticks are comonotone instead of independent, so a direction or button the
+        policy favours on every tick is held for the whole chunk rather than flickering. The
+        log-prob is still the factorized one."""
+        if couple not in self.COUPLE_MODES:
+            raise ValueError(f"couple must be one of {self.COUPLE_MODES}, not {couple!r}")
         d_lr, d_ud, d_btn = self.distributions(z_hist, side)
         if sample:
-            lr_i, ud_i = d_lr.sample(), d_ud.sample()
-            free = d_btn.sample()
+            B, T, _ = d_lr.probs.shape
+            dev = d_lr.probs.device
+            if couple in ("all", "dir"):
+                lr_i = self._inverse_cdf(d_lr.probs, torch.rand(B, 1, device=dev).expand(B, T))
+                ud_i = self._inverse_cdf(d_ud.probs, torch.rand(B, 1, device=dev).expand(B, T))
+            else:
+                lr_i, ud_i = d_lr.sample(), d_ud.sample()
+            if couple in ("all", "btn"):
+                free = (torch.rand(B, 1, N_FREE, device=dev) < d_btn.probs).float()
+            else:
+                free = d_btn.sample()
         else:
             lr_i, ud_i = d_lr.probs.argmax(-1), d_ud.probs.argmax(-1)
             free = (d_btn.probs > 0.5).float()
@@ -167,13 +261,37 @@ class SokuPolicy(nn.Module):
         return PolicyOutput(self._assemble(lr_i, ud_i, free), lp, ent)
 
     def log_prob_of(self, z_hist: torch.Tensor, side: torch.Tensor,
-                    actions: torch.Tensor):
+                    actions: torch.Tensor, return_rates: bool = False):
         """Re-score stored actions under current parameters (the GRPO ratio).
 
         Recovers the categorical index from the stored one-hot pair: this is
         lossless because `_assemble` can never set both bits of an axis.
+
+        `return_rates` adds the EXPECTED press rate per button, [10], which is
+        a third return value and off by default so existing callers are
+        untouched. It is computed from the distributions rather than from
+        sampled actions because a sampled 0/1 carries no gradient, and a
+        constraint on press rates has to be able to push back on the
+        parameters that produce them.
         """
         d_lr, d_ud, d_btn = self.distributions(z_hist, side)
+        lp, ent = self._score((d_lr, d_ud, d_btn), actions)
+        if not return_rates:
+            return lp, ent
+        # Same ten-slot order `_assemble` writes: the direction bits come from
+        # the two categoricals (index 1 and 2 of each axis), the rest are the
+        # Bernoullis' own probabilities.
+        lrp, udp, bp = d_lr.probs, d_ud.probs, d_btn.probs
+        rates = torch.stack([udp[..., 1].mean(), udp[..., 2].mean(),
+                             lrp[..., 1].mean(), lrp[..., 2].mean()]
+                            + [bp[..., i].mean() for i in range(N_FREE)])
+        return lp, ent, rates
+
+
+    @staticmethod
+    def _score(dists, actions: torch.Tensor):
+        """(log-prob, entropy) of stored ten-wide actions under given distributions."""
+        d_lr, d_ud, d_btn = dists
         lr_i = (actions[..., IDX_LEFT] > 0.5).long() + 2 * (actions[..., IDX_RIGHT] > 0.5).long()
         ud_i = (actions[..., IDX_UP] > 0.5).long() + 2 * (actions[..., IDX_DOWN] > 0.5).long()
         free = actions[..., list(FREE_BUTTONS)]
@@ -182,12 +300,26 @@ class SokuPolicy(nn.Module):
         ent = (d_lr.entropy() + d_ud.entropy()).sum(-1) + d_btn.entropy().sum((-1, -2))
         return lp, ent
 
+    def act_and_score(self, z_hist: torch.Tensor, side: torch.Tensor, sigma_frames: float,
+                      generator: torch.Generator | None = None, temp=None):
+        """Sample, jitter, and score the EXECUTED chunk, from one forward pass.
+
+        The same three steps as `forward` + `jitter_actions` + `log_prob_of`, which an actor in
+        the real game pays per decision under one interpreter lock; the second forward was half
+        of it. Returns (executed actions [B, ticks, 10], their log-prob [B]).
+        """
+        dists = self.distributions(z_hist, side, temp)
+        d_lr, d_ud, d_btn = dists
+        act = self._assemble(d_lr.sample(), d_ud.sample(), d_btn.sample())
+        act = jitter_actions(act, sigma_frames, generator=generator)
+        return act, self._score(dists, act)[0]
+
 
 def jitter_actions(actions: torch.Tensor, sigma_frames: float = 1.0,
                    generator: torch.Generator | None = None) -> torch.Tensor:
     """Shift each chunk along the tick axis by a rounded N(0, sigma) frames.
 
-    The intent is the user's: the agent presses slightly off from where it meant
+    The intent: the agent presses slightly off from where it meant
     to, so it plays like a person rather than a frame-perfect machine. Shifting
     the whole chunk in time -- rather than flipping individual bits -- is what
     makes it a *timing* error; a button flip would be a different button, which

@@ -59,6 +59,22 @@ class Config:
     enc_heads: int = 3
     enc_mlp_ratio: float = 4.0
     latent_dim: int = 192
+    # How the encoder turns patch tokens into the latent.
+    #
+    #   "cls"     the LeWM original: the [CLS] token through an MLP+BatchNorm.
+    #   "spatial" a grid latent, where image cell (r,c) owns a fixed slice of
+    #             the vector. See model/encoder.py::SpatialPool.
+    #
+    # `cls` remains the default so every checkpoint ever trained still loads
+    # and the two can be run as arms of one experiment rather than a rewrite.
+    # The measurement that motivated `spatial`: six objectives left the spatial
+    # probe between 0.540 and 0.688 against a 0.958 ceiling, and the best-
+    # supervised of them scored 0.553.
+    encoder_pool: str = "cls"
+    # Cells per side. latent_dim must divide by pool_grid^2: at 192 and 4 that
+    # is 12 channels a cell. Larger grids buy finer position and thinner
+    # per-cell semantics.
+    pool_grid: int = 4
 
     # ---------------- predictor (~9.9M) ----------------
     pred_dim: int = 384
@@ -116,6 +132,95 @@ class Config:
     # which is why the scaling has to be right up front.
     sigreg_scale_n: bool = True
     lambda_sigreg: float = 0.1
+    # Stop the prediction loss's gradient reaching the encoder through the
+    # TARGET latent. See train.py for the measurement that motivated it: the
+    # decay of spatial information is identical under every ablation of the
+    # auxiliary terms, so it is the next-latent objective itself.
+    pred_detach_target: bool = False
+
+    # Weight on the counterfactual action-discrimination term, carried through
+    # the whole run rather than bolted on afterwards. `scripts/archive/pixel_world_model/finetune_action.py`
+    # bought discrimination 1.3869 -> 0.118 nats as a 12k-step post-hoc
+    # fine-tune, at a cost of skill 0.8642 -> 0.7948 -- and Phase 1 then measured
+    # that *any* further predictive fine-tuning erodes it again, taking the
+    # held-out action->return correlation at h=4 from +0.2622 to +0.1545. A
+    # property that decays under ordinary training has to be part of the
+    # objective, not a finishing step. 0 reproduces the original run exactly.
+    cf_coef: float = 0.1
+    cf_negatives: int = 3
+
+    # Weight on supervised HUD prediction from the encoder latent. The labels are
+    # free -- data/hud.py reads them from the native 480 px frame at MAE 0.012 for
+    # health, validated against a human over 48 blind-annotated frames -- and
+    # without this nothing in the objective asks the latent to carry the state the
+    # reward reads. Measured today the encoder loses health to a residual of
+    # 0.117 against hud.py's 0.012, a 10x degradation of information that is
+    # present in its input. 0 disables the head entirely.
+    hud_coef: float = 0.25
+    # Weight on predicting the game's own state -- both players' separation,
+    # facing, guard, wrong-block, crush, knockdown and airborne -- from the
+    # encoder latent, with the gradient reaching the encoder.
+    #
+    # DEFAULTS TO 0, AND MUST. A gating field with a positive default rebuilds
+    # the architecture of every checkpoint written before it existed;
+    # `hud_coef` did that once and `idm_coef` did it again a day after the
+    # lesson was written down. 0 means old checkpoints are untouched, and
+    # `model/loading.py` restores the head for any checkpoint that has one.
+    #
+    # Labels come from `pipeline/align_sidecar.py` and never reach the policy:
+    # this shapes a world model, exactly as hud_coef does. See
+    # `model/state_head.py` for the three objectives that failed to recover
+    # position from pixels before this was reached for.
+    state_coef: float = 0.0
+    # Hidden width of the state head. 0 makes it linear, which is what
+    # it was until a linear head proved unable to fit dx and therefore
+    # unable to teach it. See model/state_head.py.
+    state_width: int = 512
+    # Weight on the play-area-mirrored copy of each batch, labelled with dx and
+    # facing negated. 0 disables it. See model/state_head.py::mirror_play for
+    # why this and not more data: the encoder reads left/right off the HUD, and
+    # only a pair whose HUD is identical can take that shortcut away.
+    mirror_coef: float = 0.0
+    # Weight on predicting the projectiles each player has in the air. Separate
+    # from state_coef because it is a different kind of target -- a variable
+    # set rather than a fixed vector -- and because it is the one the corpus
+    # only started carrying with the 24-slot capture. See
+    # `model/state_head.py::ProjectileHead`; half the cast fights at range, so
+    # what is in the air is most of what a defender is reacting to.
+    proj_coef: float = 0.0
+    # How many of the sidecar's 24 slots the head predicts, danger-first.
+    proj_slots: int = 8
+    # Weight on recovering both players' buttons from a latent transition, with
+    # the gradient reaching the ENCODER. This is the term that decides what the
+    # representation keeps.
+    #
+    # `scripts/archive/pixel_world_model/spatial_probe.py` measured the JEPA-only encoder at AUC 0.540 for
+    # "did the characters swap sides", against 0.956 for "did the HUD swap
+    # sides" -- position is absent, and blocking, dodging and spacing are all
+    # positional. Prediction alone prefers content that is *predictable*;
+    # inverse dynamics prefers content that is *controllable*, and the game
+    # lives in the second.
+    #
+    # Set at 1.0, i.e. co-primary with prediction rather than auxiliary, which is
+    # the whole point.
+    #
+    # `cf_coef` is a related idea and it is worth being precise about why it did
+    # not do this job, because the obvious explanation is wrong. It is detached
+    # in `scripts/archive/pixel_world_model/finetune_action.py` -- which is what produced
+    # `wm_cf_bnfix.pt`, the model measured at 0.540 -- but `train.py` passes
+    # `out.z` attached, so the 448 runs trained with a contrastive term that
+    # *could* reach the encoder, at cf_coef 0.1, and still reached only 0.599.
+    # So the lever is dosage and formulation, not attachment: discriminating one
+    # true action from three rolled negatives is a much weaker constraint than
+    # naming all twenty buttons at every tick.
+    idm_coef: float = 1.0
+    idm_width: int = 512
+    # Positive-class weight inside the inverse-dynamics BCE. 1.0 reproduces the
+    # first run. Above 1.0 shifts the gradient toward the presses, which are
+    # 9.85% of ticks and carry all the information -- a hypothesis about why that
+    # run's IDM loss was the largest term in the objective and still barely
+    # moved. Untested; run 2 measures `idm_acc` and settles it.
+    idm_pos_weight: float = 1.0
 
     # ---------------- optimisation ----------------
     lr: float = 5e-4
@@ -141,7 +246,7 @@ class Config:
     # Paying that per step costs more than the diagnostics are worth; 0 means
     # every step, which is only useful when debugging a specific run.
     metrics_every: int = 50
-    # Measured on an RTX 5090, batch 128, 10h Soku corpus (scripts/bench_speed):
+    # Measured on an RTX 5090, batch 128, 10h Soku corpus (scripts/archive/pixel_world_model/bench_speed):
     #
     #   per-step metrics        141.4 ms
     #   metrics every 50         93.6 ms   1.51x   <- the big one
@@ -252,6 +357,30 @@ class Config:
             ),
             **overrides,
         )
+
+    @classmethod
+    def soku448(cls, **overrides) -> "Config":
+        """Hisoutensoku at 448 px -- the resolution the game actually gives us.
+
+        `image_size = 224` was inherited wholesale from LeWorldModel's PushT
+        setting and was never a decision about this game. Captures are 480x480,
+        so the loader was throwing away 4.6x the pixels before the encoder saw a
+        frame, and the cost is measured: the spirit gauge is five six-pixel
+        hexagons that become about three pixels and probe out of the latent at
+        R^2 0.05, cards at 0.05-0.16. Health survives (its bar is 189 px) and
+        probes at 0.88.
+
+        448 rather than 480 because 480 is not divisible by patch 14, and keeping
+        the patch size is what lets a trained 224 model warm-start this one:
+        `patch_embed` is a stride-14 convolution that does not care how many
+        patches it produces, so 222 of 223 tensors transfer unchanged and only
+        `pos_embed` needs re-gridding (see `model.encoder.resize_pos_embed`).
+        The 480 -> 448 resample is 7%, which leaves a six-pixel gauge at 5.6 px.
+
+        Cost is about 4x the tokens (256 -> 1024) and, with attention quadratic
+        and the MLP linear in token count, roughly 5-7x the encoder compute.
+        """
+        return replace(cls.soku(), image_size=448, **overrides)
 
     @classmethod
     def tiny(cls, base: Optional["Config"] = None, **overrides) -> "Config":
